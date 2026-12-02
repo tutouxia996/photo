@@ -27,5 +27,7 @@ album:
   photoDraw:
     enabled: true
     apiKey: 请填写通义DashScope-API-Key
+  journalSketch:
+    enabled: true
   videoProxy:
     enqueueOnScan: true

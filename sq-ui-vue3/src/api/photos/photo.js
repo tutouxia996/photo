@@ -217,6 +217,27 @@ export function drawPhotoBatch(albumId, data) {
   })
 }
 
+/** 日记简笔画默认提示词 / 尺寸 */
+export function journalSketchDefaults() {
+  return request({
+    url: '/album/photo/journal-sketch/defaults',
+    method: 'get',
+    silent: true
+  })
+}
+
+/** 日记简笔画贴纸（万相 + 抠白底，耗时较长）；data 可含 prompt/size/negativePrompt */
+export function journalSketchPhoto(photoId, data) {
+  return request({
+    url: '/album/photo/journal-sketch/' + photoId,
+    method: 'post',
+    data: data || {},
+    timeout: 300000,
+    showActionLoading: false,
+    silent: true
+  })
+}
+
 /** 确认估计坐标并同步主轨迹 */
 export function confirmEstimatedPhoto(data) {
   return request({

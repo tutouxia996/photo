@@ -111,9 +111,22 @@ public class PhotoDrawServiceImpl implements IPhotoDrawService {
 
         try {
             AlbumProperties.PhotoDrawConfig cfg = drawCfg();
-            String dataUrl = ImageEncodeUtils.toDataUrlJpeg(originFile, cfg.getMaxInputEdge());
             String panelSize = StringUtils.isEmpty(preset.getPanelSize()) ? "960*1280" : preset.getPanelSize();
-            byte[] panelBytes = wanxiangClient.generatePanel(dataUrl, preset.getPanelPrompt(), panelSize);
+            File tmp = File.createTempFile("photo-draw-", ".jpg");
+            byte[] panelBytes;
+            try {
+                ImageEncodeUtils.writeResizedJpeg(originFile, tmp, cfg.getMaxInputEdge(), 0.82f);
+                panelBytes = wanxiangClient.generateFromFile(
+                        tmp,
+                        preset.getPanelPrompt(),
+                        panelSize,
+                        cfg.getNegativePrompt(),
+                        cfg.isPromptExtend());
+            } finally {
+                if (!tmp.delete()) {
+                    tmp.deleteOnExit();
+                }
+            }
             BufferedImage original = PhotoDrawCompositor.readImage(originFile);
             BufferedImage panel = PhotoDrawCompositor.readImage(panelBytes);
 

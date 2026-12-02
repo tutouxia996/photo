@@ -8,6 +8,7 @@ import com.sq.bus.constants.PhotoLocationSource;
 import com.sq.bus.domain.BizAlbum;
 import com.sq.bus.domain.BizPhoto;
 import com.sq.bus.domain.RegionLocateRequest;
+import com.sq.bus.domain.vo.JournalSketchRequest;
 import com.sq.bus.domain.vo.PhotoDrawBatchRequest;
 import com.sq.bus.domain.vo.PhotoDrawRequest;
 import com.sq.bus.domain.vo.PhotoScoreRequest;
@@ -15,6 +16,7 @@ import com.sq.bus.service.IBizAlbumService;
 import com.sq.bus.service.IBizPhotoService;
 import com.sq.bus.service.IBizTrackService;
 import com.sq.bus.service.IPhotoFallbackLocationService;
+import com.sq.bus.service.IJournalSketchService;
 import com.sq.bus.service.IPhotoDrawService;
 import com.sq.bus.service.IPhotoQualityService;
 import com.sq.bus.service.route.AmapPlaceSearchService;
@@ -82,6 +84,9 @@ public class BizPhotoController extends BaseController {
 
     @Autowired
     private IPhotoDrawService photoDrawService;
+
+    @Autowired
+    private IJournalSketchService journalSketchService;
 
     @Autowired
     private AmapPlaceSearchService amapPlaceSearchService;
@@ -727,6 +732,32 @@ public class BizPhotoController extends BaseController {
             return deny;
         }
         return success(photoDrawService.drawPhotoBatch(albumId, request, getUsername()));
+    }
+
+    /**
+     * 日记简笔画默认提示词 / 尺寸（前端表单回填）。
+     */
+    @PreAuthorize("@ss.hasPermi('album:photo:list')")
+    @GetMapping("/journal-sketch/defaults")
+    public AjaxResult journalSketchDefaults() {
+        return success(journalSketchService.defaults());
+    }
+
+    /**
+     * 日记简笔画贴纸：万相图生图 + 本地抠白底透明 PNG。
+     * 可传 prompt / negativePrompt / size 覆盖默认配置。
+     */
+    @PreAuthorize("@ss.hasPermi('album:photo:edit')")
+    @Log(title = "日记简笔画", businessType = BusinessType.INSERT)
+    @PostMapping("/journal-sketch/{photoId}")
+    public AjaxResult journalSketch(@PathVariable Long photoId,
+                                    @RequestBody(required = false) JournalSketchRequest request) {
+        BizPhoto photo = photoService.getById(photoId);
+        AjaxResult deny = requirePhotoEditable(photo);
+        if (deny != null) {
+            return deny;
+        }
+        return success(journalSketchService.sketchPhoto(photoId, request, getUsername()));
     }
 
     @PreAuthorize("@ss.hasAnyPermi('album:photo:query,album:photo:list,album:album:list,album:album:query')")

@@ -53,6 +53,9 @@ public class AlbumProperties {
     /** 万相图生图 + 程序拼版出海报 */
     private PhotoDrawConfig photoDraw = new PhotoDrawConfig();
 
+    /** 日记本简笔画贴纸（万相图生图 + 本地抠白底） */
+    private JournalSketchConfig journalSketch = new JournalSketchConfig();
+
     /** 阿里云盘个人相册定时同步到本地，再走磁盘扫描入库 */
     private AliyunDriveConfig aliyunDrive = new AliyunDriveConfig();
 
@@ -329,6 +332,45 @@ public class AlbumProperties {
         private int maxPollAttempts = 60;
         /** 成品 JPEG 质量 0~1，原图尺寸保存时建议 0.92+ */
         private float jpegQuality = 0.95f;
+    }
+
+    @Data
+    public static class JournalSketchConfig {
+        /** 是否启用日记简笔画 */
+        private boolean enabled = true;
+        /**
+         * 生成通道：
+         * local=本地铅笔简笔画（免费、看原图、无需 Key）；
+         * siliconflow=硅基流动 Kolors 图生图（国产、官方标免费，需注册 Key）。
+         */
+        private String provider = "local";
+        /** 硅基流动 API Key：https://cloud.siliconflow.cn */
+        private String siliconflowApiKey = "";
+        private String siliconflowBaseUrl = "https://api.siliconflow.cn/v1";
+        /** 免费图生图模型（可图 Kolors） */
+        private String siliconflowModel = "Kwai-Kolors/Kolors";
+        /**
+         * 正向提示词（siliconflow 使用；local 可忽略）。
+         * 要求白底，便于本地抠成透明贴纸。
+         */
+        private String prompt = "Convert the photo into a hand-drawn field journal sketch like Red Dead Redemption 2 Arthur Morgan journal and Uncharted 4 diary drawings. Loose imperfect graphite and ink lines, cross-hatching shadows, simplified observational details, monochrome sepia brown-black ink. Subject only, isolated sticker, pure solid white background, no paper texture, no drop shadow, no frame, no text, no watermark.";
+        private String negativePrompt = "photorealistic, color photo, smooth shading, 3d render, glossy, cluttered background, scenic backdrop, parchment paper texture, drop shadow, frame, border, text, watermark, logo, colorful";
+        /** 输出尺寸，如 1024*1024 */
+        private String size = "1024*1024";
+        /** 送检参考图最长边 */
+        private int maxInputEdge = 896;
+        /** 送检 JPEG 质量 0~1 */
+        private float inputJpegQuality = 0.72f;
+        /** 兼容旧配置，硅基流动忽略 */
+        private boolean promptExtend = false;
+        /** 近白像素亮度阈值（0-255），高于此视为背景 */
+        private int whiteThreshold = 238;
+        /** 边缘软化宽度（亮度差） */
+        private float edgeSoftness = 22f;
+        /** 抠图后裁到不透明包围盒 */
+        private boolean crop = true;
+        /** 裁切外边距像素 */
+        private int cropPadding = 8;
     }
 
     @Data

@@ -29,7 +29,15 @@
         >
           <div class="inspect-tilt" :style="tiltStyle">
             <div class="inspect-face front">
+              <img
+                v-if="item.kind === 'sketch'"
+                class="face-media media-sketch is-hires"
+                :src="frontSrc"
+                :alt="item.fileName || '简笔画'"
+                draggable="false"
+              />
               <FilmFrame
+                v-else
                 class="inspect-film"
                 :photo="filmPhoto"
                 mode="viewer"
@@ -61,7 +69,7 @@
                 />
               </FilmFrame>
             </div>
-            <div class="inspect-face back">
+            <div v-if="item.kind !== 'sketch'" class="inspect-face back">
               <FilmFrame
                 class="inspect-film"
                 :photo="filmPhoto"
@@ -85,8 +93,10 @@
       </div>
 
       <div class="inspect-chrome" aria-hidden="true">
-        <span>双击 / F 翻转</span>
-        <span class="dot">·</span>
+        <template v-if="item.kind !== 'sketch'">
+          <span>双击 / F 翻转</span>
+          <span class="dot">·</span>
+        </template>
         <span>点击空白放回</span>
         <span class="dot">·</span>
         <span>Esc 关闭</span>
@@ -198,7 +208,10 @@ const cardStyle = computed(() => {
     }
   }
   const photoA = props.item?.aspect && props.item.aspect > 0 ? props.item.aspect : 3 / 4
-  const aspect = filmStripAspect(photoA, filmStockId.value)
+  const aspect =
+    props.item?.kind === 'sketch'
+      ? photoA
+      : filmStripAspect(photoA, filmStockId.value)
   const maxW = aspect < 1 ? 'min(42vw, 340px)' : 'min(52vw, 460px)'
   return {
     aspectRatio: `${aspect}`,
@@ -238,6 +251,7 @@ function resetTilt() {
 }
 
 function toggleFlip() {
+  if (props.item?.kind === 'sketch') return
   flipping.value = true
   flipped.value = !flipped.value
   window.clearTimeout(flipTimer)
@@ -452,6 +466,12 @@ defineExpose({ close, toggleFlip })
   border-radius: 0;
   background: #111;
   pointer-events: auto;
+}
+
+.face-media.media-sketch {
+  object-fit: contain;
+  background: transparent;
+  filter: drop-shadow(1px 2px 6px rgba(20, 14, 8, 0.35));
 }
 
 .inspect-chrome {

@@ -27,7 +27,9 @@ export default defineConfig(({ mode, command }) => {
       include: ['pinyin-pro', 'qrcode', 'three']
     },
     server: {
-      port: 5177, // 5173 落在 Windows 排除端口段 5077-5176 内会 EACCES
+      // Windows Hyper-V 会动态排除端口段；当前本机 5144-5243 被占，5173/5177 都会 EACCES
+      port: 5300,
+      strictPort: true,
       host: true,
       open: true,
       proxy: {

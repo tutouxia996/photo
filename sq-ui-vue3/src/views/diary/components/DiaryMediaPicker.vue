@@ -95,22 +95,76 @@
       </el-tab-pane>
     </el-tabs>
 
+    <div v-if="asJournalSketch && tab === 'album'" class="sketch-panel">
+      <div class="sketch-row">
+        <span class="sketch-label">生成通道</span>
+        <el-select v-model="sketchProvider" size="small" style="width: 260px">
+          <el-option
+            v-for="p in sketchProviders"
+            :key="p.id"
+            :label="p.label"
+            :value="p.id"
+          />
+        </el-select>
+        <el-select v-model="sketchSize" size="small" style="width: 140px">
+          <el-option v-for="s in sketchSizes" :key="s" :label="s" :value="s" />
+        </el-select>
+        <el-button link type="primary" size="small" @click="resetSketchForm">恢复默认</el-button>
+      </div>
+      <p class="sketch-tip">{{ sketchProviderTip }}</p>
+      <div v-if="sketchProvider !== 'local'" class="sketch-row col">
+        <span class="sketch-label">提示词</span>
+        <el-input
+          v-model="sketchPrompt"
+          type="textarea"
+          :rows="4"
+          maxlength="1200"
+          show-word-limit
+          placeholder="描述简笔画风格；建议保留「纯白背景、主体贴纸」以便抠图"
+        />
+      </div>
+      <div v-if="sketchProvider === 'siliconflow'" class="sketch-row col">
+        <span class="sketch-label">反向提示词（可选）</span>
+        <el-input
+          v-model="sketchNegative"
+          type="textarea"
+          :rows="2"
+          maxlength="800"
+          show-word-limit
+          placeholder="不想出现的内容，如 photorealistic, colorful…"
+        />
+      </div>
+    </div>
+
     <template #footer>
-      <el-button @click="close">取消</el-button>
-      <el-button type="primary" :disabled="!canConfirm" :loading="confirming" @click="confirm">
-        导入{{ pendingCount ? `（${pendingCount}）` : '' }}
-      </el-button>
+      <div class="footer-row">
+        <el-checkbox
+          v-model="asJournalSketch"
+          :disabled="tab !== 'album'"
+          title="仅支持从相册选择的图片；本地上传请先入相册"
+        >
+          转为日记简笔画贴纸
+        </el-checkbox>
+        <div class="footer-actions">
+          <el-button @click="close">取消</el-button>
+          <el-button type="primary" :disabled="!canConfirm" :loading="confirming" @click="confirm">
+            导入{{ pendingCount ? `（${pendingCount}）` : '' }}
+          </el-button>
+        </div>
+      </div>
     </template>
   </el-dialog>
 </template>
 
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElLoading } from 'element-plus'
 import { getToken } from '@/utils/auth'
 import { listAlbum } from '@/api/photos/album'
-import { listPhoto } from '@/api/photos/photo'
+import { listPhoto, journalSketchPhoto, journalSketchDefaults } from '@/api/photos/photo'
 import { photoThumbSrc } from '@/utils/photoMedia.js'
+
+const SKETCH_STORE_KEY = 'album.diary.journalSketchForm'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false }
@@ -129,6 +183,40 @@ const total = ref(0)
 const selected = ref([])
 const uploads = ref([])
 const confirming = ref(false)
+/** 从相册导入时：转日记简笔画贴纸 */
+const asJournalSketch = ref(false)
+const sketchProvider = ref('local')
+const sketchProviders = ref([
+  { id: 'local', label: '本地铅笔（免费，基于原图）' },
+  { id: 'siliconflow', label: '硅基流动 Kolors（免费图生图）' }
+])
+const sketchPrompt = ref('')
+const sketchNegative = ref('')
+const sketchSize = ref('1024*1024')
+const sketchSizes = ref(['768*768', '1024*1024', '1280*1280', '960*1280', '1280*960', '720*1280', '1280*720'])
+const sketchDefaults = ref({
+  provider: 'local',
+  prompt: '',
+  negativePrompt: '',
+  size: '1024*1024'
+})
+let sketchDefaultsLoaded = false
+
+function normalizeSketchProvider(raw) {
+  const p = String(raw || '').trim().toLowerCase()
+  if (p === 'siliconflow' || p === 'kolors' || p === 'sf'
+    || p === 'pollinations' || p === 'wanxiang' || p === 'dashscope' || p === 'qwen') {
+    return 'siliconflow'
+  }
+  return 'local'
+}
+
+const sketchProviderTip = computed(() => {
+  if (sketchProvider.value === 'siliconflow') {
+    return '硅基流动 Kwai-Kolors/Kolors：国产免费图生图，会参考原照片；需在 application-local.yml 配置 siliconflowApiKey（cloud.siliconflow.cn 注册，约 2 张/分钟）。'
+  }
+  return '本地铅笔速写，免费免 Key，直接按你的照片线条转换后抠白底。'
+})
 
 const uploadUrl = import.meta.env.VITE_APP_BASE_API + '/common/upload'
 const uploadHeaders = computed(() => ({ Authorization: 'Bearer ' + getToken() }))
@@ -177,6 +265,86 @@ function onVisible(v) {
 
 function close() {
   emit('update:modelValue', false)
+}
+
+function applySketchDefaults(data) {
+  const d = data || {}
+  sketchDefaults.value = {
+    provider: normalizeSketchProvider(d.provider),
+    prompt: d.prompt || '',
+    negativePrompt: d.negativePrompt || '',
+    size: d.size || '1024*1024'
+  }
+  if (Array.isArray(d.providers) && d.providers.length) {
+    sketchProviders.value = d.providers
+  }
+  if (Array.isArray(d.sizes) && d.sizes.length) {
+    sketchSizes.value = d.sizes
+  }
+}
+
+function resetSketchForm() {
+  sketchProvider.value = normalizeSketchProvider(sketchDefaults.value.provider)
+  sketchPrompt.value = sketchDefaults.value.prompt || ''
+  sketchNegative.value = sketchDefaults.value.negativePrompt || ''
+  sketchSize.value = sketchDefaults.value.size || '1024*1024'
+  try {
+    localStorage.removeItem(SKETCH_STORE_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadSketchFormCache() {
+  try {
+    const raw = localStorage.getItem(SKETCH_STORE_KEY)
+    if (!raw) return false
+    const o = JSON.parse(raw)
+    if (o.provider) sketchProvider.value = normalizeSketchProvider(o.provider)
+    if (o.prompt) sketchPrompt.value = o.prompt
+    if (o.negativePrompt != null) sketchNegative.value = o.negativePrompt
+    if (o.size) sketchSize.value = o.size
+    return !!(o.provider || o.prompt || o.size)
+  } catch {
+    return false
+  }
+}
+
+function saveSketchFormCache() {
+  try {
+    localStorage.setItem(
+      SKETCH_STORE_KEY,
+      JSON.stringify({
+        provider: sketchProvider.value,
+        prompt: sketchPrompt.value,
+        negativePrompt: sketchNegative.value,
+        size: sketchSize.value
+      })
+    )
+  } catch {
+    /* ignore */
+  }
+}
+
+async function ensureSketchDefaults() {
+  if (sketchDefaultsLoaded) return
+  sketchDefaultsLoaded = true
+  try {
+    const res = await journalSketchDefaults()
+    applySketchDefaults(res?.data || res)
+  } catch {
+    applySketchDefaults({
+      provider: 'local',
+      prompt:
+        'Convert the photo into a hand-drawn field journal sketch like Red Dead Redemption 2 Arthur Morgan journal and Uncharted 4 diary drawings. Loose imperfect graphite and ink lines, cross-hatching shadows, simplified observational details, monochrome sepia brown-black ink. Subject only, isolated sticker, pure solid white background, no paper texture, no drop shadow, no frame, no text, no watermark.',
+      negativePrompt:
+        'photorealistic, color photo, smooth shading, 3d render, glossy, cluttered background, scenic backdrop, parchment paper texture, drop shadow, frame, border, text, watermark, logo, colorful',
+      size: '1024*1024'
+    })
+  }
+  if (!loadSketchFormCache()) {
+    resetSketchForm()
+  }
 }
 
 async function loadAlbums() {
@@ -324,8 +492,9 @@ function removeUpload(uid) {
   uploads.value = uploads.value.filter((u) => u.uid !== uid)
 }
 
-function confirm() {
+async function confirm() {
   confirming.value = true
+  let loading = null
   try {
     let items = []
     if (tab.value === 'album') {
@@ -346,9 +515,79 @@ function confirm() {
       ElMessage.warning('请先选择或上传媒体')
       return
     }
+
+    if (asJournalSketch.value) {
+      if (tab.value !== 'album') {
+        ElMessage.warning('简笔画仅支持从相册选择图片')
+        return
+      }
+      const images = items.filter((it) => it.kind !== 'video' && it.photoId)
+      if (!images.length) {
+        ElMessage.warning('请选择至少一张图片（视频无法转简笔画）')
+        return
+      }
+      if (sketchProvider.value !== 'local' && !String(sketchPrompt.value || '').trim()) {
+        ElMessage.warning('请填写简笔画提示词')
+        return
+      }
+      saveSketchFormCache()
+      const sketchPayload = {
+        provider: sketchProvider.value || 'local',
+        prompt: String(sketchPrompt.value || '').trim() || undefined,
+        negativePrompt: String(sketchNegative.value || '').trim() || undefined,
+        size: sketchSize.value
+      }
+      loading = ElLoading.service({
+        lock: true,
+        text: `正在生成日记简笔画 0/${images.length}…`,
+        background: 'rgba(40, 32, 22, 0.35)'
+      })
+      const sketched = []
+      let fail = 0
+      let lastErr = ''
+      for (let i = 0; i < images.length; i++) {
+        loading.setText(`正在生成日记简笔画 ${i + 1}/${images.length}（约 15–60 秒/张）…`)
+        try {
+          const res = await journalSketchPhoto(images[i].photoId, sketchPayload)
+          const data = res?.data || res
+          if (!data?.src) throw new Error(res?.msg || '未返回贴纸')
+          sketched.push({
+            photoId: data.sourcePhotoId ?? images[i].photoId,
+            kind: 'sketch',
+            src: data.src,
+            thumbSrc: data.thumbSrc || data.src,
+            fileName: data.fileName || images[i].fileName || '',
+            aspect: data.aspect || null
+          })
+        } catch (e) {
+          fail++
+          lastErr =
+            e?.response?.data?.msg ||
+            e?.message ||
+            (typeof e === 'string' ? e : '') ||
+            '未知错误'
+          console.warn('journal sketch failed', images[i].photoId, e)
+        }
+      }
+      loading.close()
+      loading = null
+      if (!sketched.length) {
+        const tip = lastErr
+          ? `简笔画生成失败：${lastErr}`
+          : '简笔画生成失败，请稍后重试'
+        ElMessage.error({ message: tip, duration: 8000, showClose: true })
+        return
+      }
+      if (fail) {
+        ElMessage.warning(`已生成 ${sketched.length} 张，失败 ${fail} 张${lastErr ? `（${lastErr}）` : ''}`)
+      }
+      items = sketched
+    }
+
     emit('confirm', items)
     close()
   } finally {
+    if (loading) loading.close()
     confirming.value = false
   }
 }
@@ -360,12 +599,67 @@ watch(
     tab.value = 'album'
     selected.value = []
     uploads.value = []
+    asJournalSketch.value = false
+    ensureSketchDefaults()
     loadAlbums()
   }
 )
+
+watch(tab, (t) => {
+  if (t !== 'album') asJournalSketch.value = false
+})
+
+watch(asJournalSketch, (on) => {
+  if (on) ensureSketchDefaults()
+})
 </script>
 
 <style scoped lang="scss">
+.sketch-panel {
+  margin: 10px 0 4px;
+  padding: 10px 12px;
+  border: 1px solid rgba(62, 52, 38, 0.12);
+  border-radius: 10px;
+  background: rgba(255, 252, 245, 0.85);
+}
+.sketch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  &.col {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  &:last-child {
+    margin-bottom: 0;
+  }
+}
+.sketch-label {
+  flex: none;
+  font-size: 12px;
+  color: rgba(62, 52, 38, 0.72);
+}
+.sketch-tip {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(62, 52, 38, 0.58);
+}
+.footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+.footer-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
 .picker-tabs {
   :deep(.el-tabs__header) {
     margin-bottom: 8px;

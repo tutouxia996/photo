@@ -22,15 +22,19 @@ album:
       apiKey: 请填写聚合火车API-Key
   aiLandmark:
     enabled: true
-    # 通义千问：https://dashscope.console.aliyun.com/apiKey
-    apiKey: 请填写通义DashScope-API-Key
+    # 通义百炼 API-KEY（sk- 开头）：https://bailian.console.aliyun.com/?tab=model#/api-key
+    # 必须换成真实 Key；留「请填写…」会被拒绝并报 401
+    apiKey:
     baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
     model: qwen-vl-plus
     maxSample: 40
   photoDraw:
     enabled: true
-    # 可与 aiLandmark 共用同一 Key；需在百炼控制台开通万相图生图
-    apiKey: 请填写通义DashScope-API-Key
+    # 可与 aiLandmark 共用同一 Key（空则复用）；需开通万相图生图
+    apiKey:
+  # 日记简笔画贴纸（默认复用 photoDraw/aiLandmark 的 Key）
+  journalSketch:
+    enabled: true
   # 阿里云盘个人相册同步（详见 doc/阿里云盘相册同步.md）
   aliyunDrive:
     enabled: true

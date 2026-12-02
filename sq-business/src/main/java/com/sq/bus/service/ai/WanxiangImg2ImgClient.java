@@ -10,22 +10,29 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import javax.net.ssl.SSLException;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
  * 通义万相图生图（wan2.5-i2i-preview），异步提交 + 轮询。
+ * 优先：本地文件 → 百炼临时 OSS → 短 JSON；避免大 base64 触发 SSL 写失败。
  */
 @Service
 public class WanxiangImg2ImgClient {
 
     private static final Logger log = LoggerFactory.getLogger(WanxiangImg2ImgClient.class);
+
+    private static final int MAX_TRANSIENT_RETRIES = 3;
 
     @Autowired
     private AlbumProperties albumProperties;
@@ -34,33 +41,81 @@ public class WanxiangImg2ImgClient {
         return StringUtils.isNotEmpty(resolveApiKey());
     }
 
+    /** 未配置或仍是占位符时抛出可读错误 */
+    public void requireConfigured() {
+        ensureApiKeyReady();
+    }
+
     /**
      * 图生图，返回生成面板 PNG/JPEG 字节。
      */
     public byte[] generatePanel(String imageDataUrl, String prompt, String size) {
-        if (!isConfigured()) {
-            throw new ServiceException("未配置万相图生图：请在 application-local.yml 设置 album.photoDraw.apiKey（或复用 AI_LANDMARK_API_KEY）");
+        AlbumProperties.PhotoDrawConfig cfg = cfg();
+        String neg = cfg == null ? null : cfg.getNegativePrompt();
+        boolean extend = cfg == null || cfg.isPromptExtend();
+        return generateImage(imageDataUrl, prompt, size, neg, extend);
+    }
+
+    /**
+     * 推荐：本地参考图文件（会先上传百炼临时空间，再图生图）。
+     */
+    public byte[] generateFromFile(File imageFile, String prompt, String size,
+                                   String negativePrompt, boolean promptExtend) {
+        ensureApiKeyReady();
+        if (imageFile == null || !imageFile.isFile()) {
+            throw new ServiceException("参考图文件不存在");
         }
+        if (StringUtils.isEmpty(prompt)) {
+            throw new ServiceException("提示词为空");
+        }
+        AlbumProperties.PhotoDrawConfig cfg = cfg();
+        String model = StringUtils.isEmpty(cfg.getModel()) ? "wan2.5-i2i-preview" : cfg.getModel().trim();
+        try {
+            String ossUrl = DashScopeTempUpload.upload(apiBase(), resolveApiKey(), model, imageFile);
+            return generateWithImageRef(ossUrl, true, prompt, size, negativePrompt, promptExtend);
+        } catch (ServiceException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("wanxiang generateFromFile failed: {}", e.getMessage());
+            throw new ServiceException("万相图生图失败：" + friendlyNetworkTip(e));
+        }
+    }
+
+    /**
+     * 图生图（可覆盖反向提示词与 prompt_extend）。imageRef 可为 data URL 或 oss://。
+     */
+    public byte[] generateImage(String imageDataUrl, String prompt, String size,
+                                String negativePrompt, boolean promptExtend) {
+        ensureApiKeyReady();
         if (StringUtils.isEmpty(imageDataUrl)) {
             throw new ServiceException("参考图为空");
         }
+        if (StringUtils.isEmpty(prompt)) {
+            throw new ServiceException("提示词为空");
+        }
+        boolean oss = imageDataUrl.startsWith("oss://");
+        return generateWithImageRef(imageDataUrl, oss, prompt, size, negativePrompt, promptExtend);
+    }
+
+    private byte[] generateWithImageRef(String imageRef, boolean resolveOss, String prompt, String size,
+                                        String negativePrompt, boolean promptExtend) {
         AlbumProperties.PhotoDrawConfig cfg = cfg();
         String model = StringUtils.isEmpty(cfg.getModel()) ? "wan2.5-i2i-preview" : cfg.getModel().trim();
         String outputSize = StringUtils.isEmpty(size) ? "960*1280" : size.trim();
 
         JSONObject input = new JSONObject();
-        input.put("prompt", prompt);
+        input.put("prompt", prompt.trim());
         JSONArray images = new JSONArray();
-        images.add(imageDataUrl);
+        images.add(imageRef);
         input.put("images", images);
+        if (StringUtils.isNotEmpty(negativePrompt)) {
+            input.put("negative_prompt", negativePrompt.trim());
+        }
 
         JSONObject parameters = new JSONObject();
-        parameters.put("prompt_extend", cfg.isPromptExtend());
+        parameters.put("prompt_extend", promptExtend);
         parameters.put("n", 1);
         parameters.put("size", outputSize);
-        if (StringUtils.isNotEmpty(cfg.getNegativePrompt())) {
-            input.put("negative_prompt", cfg.getNegativePrompt().trim());
-        }
 
         JSONObject body = new JSONObject();
         body.put("model", model);
@@ -69,19 +124,36 @@ public class WanxiangImg2ImgClient {
 
         String base = apiBase();
         String createUrl = base + "/services/aigc/image2image/image-synthesis";
-        try {
-            JSONObject createResp = postJson(createUrl, resolveApiKey(), body.toJSONString(),
-                    cfg.getConnectTimeoutMs(), cfg.getReadTimeoutMs(), true);
-            String taskId = extractTaskId(createResp);
-            JSONObject done = pollTask(base, taskId, cfg);
-            String imageUrl = extractImageUrl(done);
-            return downloadBytes(imageUrl, cfg.getReadTimeoutMs());
-        } catch (ServiceException e) {
-            throw e;
-        } catch (Exception e) {
-            log.warn("wanxiang img2img failed: {}", e.getMessage());
-            throw new ServiceException("万相图生图失败：" + e.getMessage());
+        String json = body.toJSONString();
+        Exception last = null;
+        for (int attempt = 1; attempt <= MAX_TRANSIENT_RETRIES; attempt++) {
+            try {
+                JSONObject createResp = postJson(createUrl, resolveApiKey(), json,
+                        cfg.getConnectTimeoutMs(), cfg.getReadTimeoutMs(), true, resolveOss);
+                String taskId = extractTaskId(createResp);
+                JSONObject done = pollTask(base, taskId, cfg);
+                String imageUrl = extractImageUrl(done);
+                return downloadBytes(imageUrl, cfg.getReadTimeoutMs());
+            } catch (ServiceException e) {
+                throw e;
+            } catch (Exception e) {
+                last = e;
+                if (!isTransientNetwork(e) || attempt >= MAX_TRANSIENT_RETRIES) {
+                    break;
+                }
+                log.warn("wanxiang img2img transient error attempt {}/{}: {}",
+                        attempt, MAX_TRANSIENT_RETRIES, rootMessage(e));
+                try {
+                    Thread.sleep(800L * attempt);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
+        String tip = friendlyNetworkTip(last);
+        log.warn("wanxiang img2img failed: {}", tip);
+        throw new ServiceException("万相图生图失败：" + tip);
     }
 
     private JSONObject pollTask(String base, String taskId, AlbumProperties.PhotoDrawConfig cfg) throws Exception {
@@ -174,7 +246,8 @@ public class WanxiangImg2ImgClient {
     }
 
     private JSONObject postJson(String url, String apiKey, String jsonBody,
-                                int connectTimeoutMs, int readTimeoutMs, boolean async) throws Exception {
+                                int connectTimeoutMs, int readTimeoutMs, boolean async,
+                                boolean resolveOss) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(Math.max(3000, connectTimeoutMs));
         conn.setReadTimeout(Math.max(10000, readTimeoutMs));
@@ -183,13 +256,23 @@ public class WanxiangImg2ImgClient {
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         conn.setRequestProperty("Accept", "application/json");
         conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+        conn.setRequestProperty("Connection", "close");
         if (async) {
             conn.setRequestProperty("X-DashScope-Async", "enable");
+        }
+        if (resolveOss) {
+            conn.setRequestProperty("X-DashScope-OssResourceResolve", "enable");
         }
         byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
         conn.setFixedLengthStreamingMode(bytes.length);
         OutputStream os = conn.getOutputStream();
-        os.write(bytes);
+        int off = 0;
+        final int chunk = 16 * 1024;
+        while (off < bytes.length) {
+            int len = Math.min(chunk, bytes.length - off);
+            os.write(bytes, off, len);
+            off += len;
+        }
         os.flush();
         os.close();
         return readResponse(conn);
@@ -202,13 +285,18 @@ public class WanxiangImg2ImgClient {
         conn.setRequestMethod("GET");
         conn.setRequestProperty("Accept", "application/json");
         conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+        conn.setRequestProperty("Connection", "close");
         return readResponse(conn);
     }
 
     private JSONObject readResponse(HttpURLConnection conn) throws Exception {
         int code = conn.getResponseCode();
-        BufferedReader reader = new BufferedReader(new InputStreamReader(
-                code >= 400 ? conn.getErrorStream() : conn.getInputStream(), StandardCharsets.UTF_8));
+        InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        if (stream == null) {
+            conn.disconnect();
+            throw new ServiceException("万相接口无响应体 HTTP " + code);
+        }
+        BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
         StringBuilder sb = new StringBuilder();
         String line;
         while ((line = reader.readLine()) != null) {
@@ -227,16 +315,87 @@ public class WanxiangImg2ImgClient {
         return resp;
     }
 
+    private static boolean isTransientNetwork(Throwable e) {
+        Throwable t = e;
+        while (t != null) {
+            if (t instanceof SSLException
+                    || t instanceof SocketException
+                    || t instanceof SocketTimeoutException) {
+                return true;
+            }
+            String m = t.getMessage();
+            if (m != null) {
+                String lower = m.toLowerCase();
+                if (lower.contains("connection reset")
+                        || lower.contains("connection has been shutdown")
+                        || lower.contains("broken pipe")
+                        || lower.contains("error writing request body")
+                        || lower.contains("ssl")
+                        || lower.contains("timed out")
+                        || lower.contains("unexpected end of stream")) {
+                    return true;
+                }
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private static String rootMessage(Throwable e) {
+        if (e == null) {
+            return "unknown";
+        }
+        Throwable t = e;
+        while (t.getCause() != null && t.getCause() != t) {
+            t = t.getCause();
+        }
+        String msg = t.getMessage();
+        return StringUtils.isEmpty(msg) ? t.getClass().getSimpleName() : msg;
+    }
+
+    private static String friendlyNetworkTip(Throwable e) {
+        String root = rootMessage(e);
+        if (isTransientNetwork(e)) {
+            return root + "（网络写中断；若反复出现请检查到 dashscope.aliyuncs.com / OSS 的连通性）";
+        }
+        return root;
+    }
+
     private String resolveApiKey() {
         AlbumProperties.PhotoDrawConfig cfg = cfg();
-        if (cfg != null && StringUtils.isNotEmpty(cfg.getApiKey())) {
-            return cfg.getApiKey().trim();
+        String fromDraw = sanitizeApiKey(cfg == null ? null : cfg.getApiKey());
+        if (StringUtils.isNotEmpty(fromDraw)) {
+            return fromDraw;
         }
         AlbumProperties.AiLandmarkConfig ai = albumProperties.getAiLandmark();
-        if (ai != null && StringUtils.isNotEmpty(ai.getApiKey())) {
-            return ai.getApiKey().trim();
+        String fromAi = sanitizeApiKey(ai == null ? null : ai.getApiKey());
+        if (StringUtils.isNotEmpty(fromAi)) {
+            return fromAi;
         }
         return "";
+    }
+
+    /** 过滤 example 占位符，避免把「请填写…」当成真 Key 打到百炼 → 401 */
+    private static String sanitizeApiKey(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String k = raw.trim();
+        if (k.isEmpty()) {
+            return "";
+        }
+        if (k.contains("请填写") || k.contains("your_") || k.contains("changeme")
+                || k.contains("xxxx") || k.contains("XXXX") || k.equals("sk-xxx")) {
+            return "";
+        }
+        return k;
+    }
+
+    public void ensureApiKeyReady() {
+        if (StringUtils.isEmpty(resolveApiKey())) {
+            throw new ServiceException(
+                    "未配置有效的通义 DashScope API Key：请在 application-local.yml 填写 album.photoDraw.apiKey 或 album.aiLandmark.apiKey（以 sk- 开头，勿留「请填写…」占位符），或设置环境变量 AI_LANDMARK_API_KEY 后重启");
+        }
     }
 
     private String apiBase() {

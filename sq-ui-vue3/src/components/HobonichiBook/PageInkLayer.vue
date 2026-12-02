@@ -54,14 +54,37 @@
           erasable: tool === 'eraser',
           pinned: isPinned(item),
           lifted: isInspectHidden(item),
-          video: item.kind === 'video'
+          video: item.kind === 'video',
+          sketch: item.kind === 'sketch'
         }"
         :style="mediaStyle(item, idx)"
         :title="isPinned(item) ? '已用美纹纸固定，不可移动或拿起' : undefined"
         @pointerdown.stop="onMediaPointerDown($event, item)"
         @dblclick.prevent.stop="onMediaDblClick($event, item)"
       >
+        <!-- 简笔画贴纸：透明 PNG，不套胶片框 -->
+        <template v-if="item.kind === 'sketch'">
+          <img
+            v-if="mediaThumbSrc(item) && !isMediaReady(item)"
+            class="media-el media-el--thumb media-sketch-preview"
+            :src="mediaThumbSrc(item)"
+            alt=""
+            draggable="false"
+            decoding="async"
+          />
+          <img
+            class="media-el media-el--full media-sketch is-hires"
+            :class="{ ready: isMediaReady(item) }"
+            :src="mediaSrc(item)"
+            :alt="item.fileName || ''"
+            draggable="false"
+            decoding="async"
+            @load="onMediaFullLoad($event, item)"
+            @dblclick.prevent.stop="onMediaDblClick($event, item)"
+          />
+        </template>
         <FilmFrame
+          v-else
           class="media-film"
           :photo="filmPhotoOf(item)"
           mode="thumb"
@@ -2249,6 +2272,26 @@ onUnmounted(() => {
   border-radius: 0;
   background: #111;
   pointer-events: auto;
+}
+
+/* 简笔画贴纸：透明底 + contain，贴在纸面上 */
+.media-box.sketch {
+  box-shadow: none;
+  overflow: visible;
+  background: transparent;
+}
+.media-box.sketch .media-sketch,
+.media-box.sketch .media-sketch-preview {
+  object-fit: contain;
+  background: transparent;
+  filter: drop-shadow(0.5px 1px 2px rgba(40, 28, 16, 0.22));
+}
+.media-box.sketch .media-sketch-preview {
+  filter: blur(6px) drop-shadow(0.5px 1px 2px rgba(40, 28, 16, 0.18));
+}
+.media-box.sketch.inspectable:hover {
+  box-shadow: none;
+  filter: brightness(1.03);
 }
 
 .media-el--thumb {

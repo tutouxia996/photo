@@ -220,7 +220,8 @@ function mediaSize(item) {
   const aspect = item.aspect && item.aspect > 0 ? item.aspect : 4 / 3
   // 一律按单页坐标存，对开显示时再映射，避免 spread 宽高比拉歪
   const w = mediaWidthForPage(false)
-  const h = mediaHeightForWidth(w, aspect, false)
+  // 简笔画贴纸不加胶片外框比例
+  const h = mediaHeightForWidth(w, aspect, false, { plain: item.kind === 'sketch' })
   return { w, h, aspect }
 }
 

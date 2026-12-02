@@ -262,6 +262,20 @@ album:
     pollIntervalMs: 2500
     maxPollAttempts: 60
     jpegQuality: 0.95
+  # 日记本简笔画：local 本地免费；siliconflow=硅基流动 Kolors 免费图生图
+  journalSketch:
+    enabled: true
+    provider: local
+    siliconflowApiKey: ${SILICONFLOW_API_KEY:}
+    siliconflowBaseUrl: https://api.siliconflow.cn/v1
+    siliconflowModel: Kwai-Kolors/Kolors
+    size: 1024*1024
+    maxInputEdge: 896
+    inputJpegQuality: 0.72
+    whiteThreshold: 238
+    edgeSoftness: 22
+    crop: true
+    cropPadding: 8
   # 阿里云盘同步默认值（实际配置请在后台「相册管理 → 云盘同步」保存；此处仅作未保存前的回落）
   aliyunDrive:
     enabled: false

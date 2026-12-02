@@ -101,6 +101,7 @@ export function clampMediaRect(x, y, w, h, { maxW = 0.92, maxH = 0.85 } = {}) {
 export function normalizeMediaLayer(layer) {
   if (!layer || layer.type !== 'media') return layer
   const aspect = layer.aspect && layer.aspect > 0 ? layer.aspect : 4 / 3
+  const sizeOpts = { plain: layer.kind === 'sketch' }
 
   if (layer.space === 'spread') {
     let x0 = layer.x || 0
@@ -111,7 +112,7 @@ export function normalizeMediaLayer(layer) {
     x0 = Math.min(1 - w0, Math.max(0, x0))
     const crosses = x0 < 0.5 && x0 + w0 > 0.5
     if (crosses) {
-      const h0 = mediaHeightForWidth(w0, aspect, true)
+      const h0 = mediaHeightForWidth(w0, aspect, true, sizeOpts)
       const box = clampMediaRect(x0, layer.y || 0, w0, h0, { maxW: 0.55, maxH: 0.62 })
       return {
         ...layer,
@@ -127,7 +128,7 @@ export function normalizeMediaLayer(layer) {
     if (w > 0.72) w = 0.42
     w = Math.min(0.72, Math.max(0.16, w))
     x = Math.min(1 - w, Math.max(0, x))
-    const h = mediaHeightForWidth(w, aspect, false)
+    const h = mediaHeightForWidth(w, aspect, false, sizeOpts)
     const box = clampMediaRect(x, layer.y || 0, w, h)
     return {
       ...layer,
@@ -143,7 +144,7 @@ export function normalizeMediaLayer(layer) {
   if (x + w > 1.02) {
     const sx = x * 0.5
     const sw = Math.min(0.55, w * 0.5)
-    const sh = mediaHeightForWidth(sw, aspect, true)
+    const sh = mediaHeightForWidth(sw, aspect, true, sizeOpts)
     const box = clampMediaRect(sx, layer.y || 0, sw, sh, { maxW: 0.55, maxH: 0.62 })
     return {
       ...layer,
@@ -154,7 +155,7 @@ export function normalizeMediaLayer(layer) {
   }
   if (x + w > 1) w = Math.max(0.12, 1 - x)
 
-  const expectH = mediaHeightForWidth(w, aspect, false)
+  const expectH = mediaHeightForWidth(w, aspect, false, sizeOpts)
   const h = layer.h && layer.h > 0.05 ? layer.h : expectH
   const fixedH =
     layer.aspect && layer.aspect > 0 && Math.abs(h - expectH) / Math.max(expectH, 1e-6) > 0.25
@@ -169,9 +170,10 @@ export function normalizeMediaLayer(layer) {
 }
 
 /** 按目标显示宽（归一化）与图片宽高比，计算页内/对开归一化高度（含胶片边框） */
-export function mediaHeightForWidth(w, aspect, spread) {
+export function mediaHeightForWidth(w, aspect, spread, options = {}) {
   const photoA = aspect > 0 ? aspect : 4 / 3
-  const a = filmStripAspect(photoA)
+  // 简笔画贴纸不加胶片外框
+  const a = options.plain ? photoA : filmStripAspect(photoA)
   if (spread) {
     // 视觉比 = (w * 2 * pageW) / (h * pageH) = a  →  h = 2*w*PAGE_ASPECT/a
     return Math.min(0.62, Math.max(0.1, (2 * w * PAGE_ASPECT) / a))
@@ -877,6 +879,27 @@ function drawMedia(g, layer, W, H, onMediaReady) {
   g.translate(x + boxW / 2, y + boxH / 2)
   if (rot) g.rotate(rot)
   g.translate(-boxW / 2, -boxH / 2)
+
+  // 简笔画贴纸：透明 PNG 直接贴纸，不加胶片
+  if (layer.kind === 'sketch') {
+    g.shadowColor = 'rgba(40, 28, 16, 0.22)'
+    g.shadowBlur = Math.max(3, boxW * 0.02)
+    g.shadowOffsetX = 0.5
+    g.shadowOffsetY = 1
+    if (img) {
+      if (soft) {
+        g.save()
+        g.filter = 'blur(4px)'
+        drawContainImage(g, img, 0, 0, boxW, boxH)
+        g.restore()
+      } else {
+        drawContainImage(g, img, 0, 0, boxW, boxH)
+      }
+    }
+    g.shadowColor = 'transparent'
+    g.restore()
+    return
+  }
 
   // 胶片外阴影（暗底，避免旧版奶油纸框发光感）
   g.shadowColor = 'rgba(20, 14, 8, 0.35)'
