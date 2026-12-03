@@ -240,6 +240,7 @@ import {
   simplifyStroke,
   tapePinsLayer
 } from './pageContent.js'
+import { densifyStrokePoints, getBrushPreset } from './brushPresets.js'
 import { JING_FONT_ID, ensureDiaryFonts } from './diaryFonts.js'
 import {
   clampTapePosition,
@@ -284,6 +285,8 @@ const props = defineProps({
   /** 新建文字框字体 id，见 DIARY_TEXT_FONTS */
   fontFamily: { type: String, default: 'default' },
   penWidth: { type: Number, default: 0.004 },
+  /** 画笔预设 id，见 brushPresets.js */
+  brushId: { type: String, default: 'pen' },
   rect: { type: Object, default: () => ({ x: 0, y: 0, w: 0, h: 0 }) },
   /** 对开外缘可拖翻的宽度（相对整幅）；略加大便于回翻 */
   previewStrokes: { type: Boolean, default: true },
@@ -917,15 +920,26 @@ function onMediaImgLoad(e, m) {
   upsertMediaLayer({ ...m, aspect, h: expectH })
 }
 
+function inkCssSize() {
+  return {
+    w: Math.max(1, Math.round(props.rect.w || 1)),
+    h: Math.max(1, Math.round(props.rect.h || 1))
+  }
+}
+
 function syncCanvasSize() {
   const cv = drawRef.value
   if (!cv) return
-  const w = Math.max(1, Math.round(props.rect.w || 1))
-  const h = Math.max(1, Math.round(props.rect.h || 1))
-  if (cv.width !== w || cv.height !== h) {
-    cv.width = w
-    cv.height = h
+  const { w, h } = inkCssSize()
+  const dpr = Math.min(2, window.devicePixelRatio || 1)
+  const bw = Math.max(1, Math.round(w * dpr))
+  const bh = Math.max(1, Math.round(h * dpr))
+  if (cv.width !== bw || cv.height !== bh) {
+    cv.width = bw
+    cv.height = bh
   }
+  cv.style.width = `${w}px`
+  cv.style.height = `${h}px`
   redrawInk()
 }
 
@@ -933,20 +947,23 @@ function redrawInk() {
   const cv = drawRef.value
   if (!cv) return
   const g = cv.getContext('2d')
-  g.clearRect(0, 0, cv.width, cv.height)
+  const { w, h } = inkCssSize()
+  const dpr = Math.min(2, window.devicePixelRatio || 1)
+  g.setTransform(dpr, 0, 0, dpr, 0, 0)
+  g.clearRect(0, 0, w, h)
   // 仅画笔/橡皮工具用 HTML 笔迹；翻页工具走纸面烘焙，避免压住贴图
   const strokeOnHtml = props.previewStrokes && (props.tool === 'pen' || props.tool === 'eraser')
   if (strokeOnHtml) {
     for (const layer of viewLayers.value) {
       if (layer && layer.type === 'stroke') {
-        paintStrokeOnCtx(g, layer, cv.width, cv.height, 1)
+        paintStrokeOnCtx(g, layer, w, h, 1)
       }
     }
   }
   const d = drafting.value
   if (!d || !d.points || !d.points.length) return
   const showW = isSpread.value ? (d.width || props.penWidth) * 0.5 : (d.width || props.penWidth)
-  paintStrokeOnCtx(g, { ...d, width: showW }, cv.width, cv.height, 1)
+  paintStrokeOnCtx(g, { ...d, width: showW }, w, h, 1)
 }
 
 function readPressure(e) {
@@ -1107,6 +1124,7 @@ function onDrawDown(e) {
       id: newId('s'),
       type: 'stroke',
       tool: 'pen',
+      brush: props.brushId || 'pen',
       color: props.color,
       width: props.penWidth,
       points: [[p.x, p.y, p.pressure]]
@@ -1196,7 +1214,13 @@ function onDrawMove(e) {
   }
   if (!drafting.value) return
   const p = localNorm(e)
-  drafting.value.points.push([p.x, p.y, p.pressure])
+  const brush = getBrushPreset(drafting.value.brush || props.brushId || 'pen')
+  const step = Math.max(0.002, (drafting.value.width || props.penWidth) * (brush.widthMul || 1) * 0.35)
+  drafting.value.points = densifyStrokePoints(
+    drafting.value.points,
+    [p.x, p.y, p.pressure],
+    Math.max(step, 0.0035)
+  )
   redrawInk()
 }
 
@@ -1226,7 +1250,7 @@ function onDrawUp(e) {
   const d = drafting.value
   if (!d) return
   drafting.value = null
-  const pts = simplifyStroke(d.points, isSpread.value ? 0.0015 : 0.002)
+  const pts = simplifyStroke(d.points, isSpread.value ? 0.0008 : 0.001)
   redrawInk()
   if (!pts.length) return
 
@@ -1236,6 +1260,7 @@ function onDrawUp(e) {
       type: 'stroke',
       space: 'spread',
       tool: 'pen',
+      brush: d.brush || props.brushId || 'pen',
       color: d.color,
       width: d.width || props.penWidth,
       points: pts

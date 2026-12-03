@@ -47,6 +47,7 @@
           :color="inkColor"
           :font-family="fontFamily"
           :pen-width="penWidth"
+          :brush-id="brushId"
           :rect="spreadOverlayRect"
           :preview-strokes="inkPreview"
           :interactive="inkInteractive"
@@ -137,6 +138,8 @@ const props = defineProps({
   /** 文字工具字体 id */
   fontFamily: { type: String, default: 'default' },
   penWidth: { type: Number, default: 0.004 },
+  /** 画笔预设 id */
+  brushId: { type: String, default: 'pen' },
   /** Map 或普通对象：pageNo -> content */
   pageContents: { type: [Map, Object], default: () => new Map() }
 })
@@ -273,7 +276,7 @@ const hintText = computed(() => {
   if (inspectItem.value?.kind === 'ticket') return '拖动看正反面 · 滚轮放大 · 点击空白放回'
   if (inspectItem.value) return '双击翻转背面 · 点击空白放回'
   if (props.tool === 'view') return '点击相片 / 纸条 / 物品拿起查看'
-  if (props.tool === 'pen') return '在纸面上书写'
+  if (props.tool === 'pen') return '在纸面上书写 · 可切换钢笔/铅笔/马克笔/软笔/荧光笔'
   if (props.tool === 'text') return '点击放置文字'
   if (props.tool === 'media') return '拖动贴图 · 右下角缩放 · 点空白导入'
   if (props.tool === 'tape') return '拖出美纹纸 · 压住的固定 · 盖在上面的仍可拿起'

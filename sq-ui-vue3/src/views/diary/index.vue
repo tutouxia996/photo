@@ -47,6 +47,18 @@
           </select>
         </label>
 
+        <label class="brush-wrap" title="画笔效果" :class="{ disabled: tool !== 'pen' }">
+          <select
+            v-model="brushId"
+            class="brush-select"
+            :disabled="tool !== 'pen'"
+          >
+            <option v-for="b in brushPresets" :key="b.id" :value="b.id" :title="b.tip">
+              {{ b.label }}
+            </option>
+          </select>
+        </label>
+
         <label class="width-wrap" title="笔粗" :class="{ disabled: tool !== 'pen' }">
           <input
             v-model.number="penWidthUi"
@@ -87,6 +99,7 @@
         :ink-color="inkColor"
         :font-family="textFontFamily"
         :pen-width="penWidth"
+        :brush-id="brushId"
         :page-contents="pageContents"
         @change="onBookChange"
         @need-pages="onNeedPages"
@@ -130,6 +143,7 @@ import {
   mediaWidthForPage,
   newId
 } from '@/components/HobonichiBook/pageContent.js'
+import { BRUSH_PRESETS } from '@/components/HobonichiBook/brushPresets.js'
 import { getMineBook } from '@/api/journal/book'
 import { useJournalPages } from './composables/useJournalPages.js'
 import DiaryMediaPicker from './components/DiaryMediaPicker.vue'
@@ -151,6 +165,8 @@ const inkColor = ref('#2B2A33')
 const textFonts = DIARY_TEXT_FONTS
 const textFontFamily = ref('JingXiaopeng')
 const penWidthUi = ref(3)
+const brushPresets = BRUSH_PRESETS
+const brushId = ref('pen')
 
 const textFontCss = computed(() => {
   const hit = textFonts.find((f) => f.id === textFontFamily.value)
@@ -166,7 +182,7 @@ const exporting = ref(false)
 const tools = [
   { id: 'view', label: '查看', tip: '拿起查看：点击相片/纸条/物品 · 双击翻转背面' },
   { id: 'turn', label: '翻页', tip: '仅翻页：拖页角或按 ← →' },
-  { id: 'pen', label: '画笔', tip: '仅书写：在纸面上画' },
+  { id: 'pen', label: '画笔', tip: '书写：钢笔/铅笔/马克笔/软笔/荧光笔' },
   { id: 'text', label: '文字', tip: '仅文字：点击放置文字框' },
   { id: 'media', label: '图片', tip: '仅贴图：拖动缩放；再点本按钮或点空白可导入' },
   { id: 'tape', label: '美纹纸', tip: '拖出胶条：压在胶条下的图/卡片会固定；盖在上面且无胶条的仍可拿起' },
@@ -555,6 +571,32 @@ onUnmounted(() => {
 .font-select {
   height: 28px;
   max-width: 108px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(62, 52, 38, 0.16);
+  background: rgba(255, 252, 245, 0.9);
+  color: #3e3426;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  outline: none;
+  &:disabled {
+    cursor: default;
+  }
+}
+
+.brush-wrap {
+  display: inline-flex;
+  align-items: center;
+  &.disabled {
+    opacity: 0.35;
+    pointer-events: none;
+  }
+}
+
+.brush-select {
+  height: 28px;
+  max-width: 88px;
   padding: 0 8px;
   border-radius: 8px;
   border: 1px solid rgba(62, 52, 38, 0.16);

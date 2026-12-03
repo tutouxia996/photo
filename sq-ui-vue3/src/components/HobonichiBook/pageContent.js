@@ -14,6 +14,7 @@ import {
   ensureDiaryFonts,
   resolveTextFontCss
 } from './diaryFonts.js'
+import { getBrushPreset, paintBrushStroke } from './brushPresets.js'
 import { drawSpreadTapeOnPage, drawTapeLayerOnCtx } from './maskingTape.js'
 import {
   drawSpreadTicketOnPage,
@@ -357,6 +358,7 @@ export function mergeSpreadLayers(leftContent, rightContent) {
       type: 'stroke',
       space: 'spread',
       tool: sample.tool || 'pen',
+      brush: sample.brush || 'pen',
       color: sample.color || '#2B2A33',
       width: (sample.width || 0.004) * 0.5,
       points: pts,
@@ -385,7 +387,8 @@ export function simplifyStroke(points, minDist = 0.002) {
 export function hitTestStroke(layer, x, y, threshold = 0.012) {
   if (!layer || layer.type !== 'stroke' || !layer.points) return false
   const pts = layer.points
-  const t = Math.max(threshold, (layer.width || 0.004) * 2.5)
+  const brushMul = getBrushPreset(layer.brush || 'pen').widthMul || 1
+  const t = Math.max(threshold, (layer.width || 0.004) * 2.5 * brushMul)
   if (pts.length === 1) {
     return Math.hypot(x - pts[0][0], y - pts[0][1]) <= t
   }
@@ -584,54 +587,9 @@ export function paintLayers(
   }
 }
 
-function strokePxWidth(layer, point, W, widthScale = 1) {
-  const base = (layer.width || 0.004) * widthScale * W
-  return Math.max(1, base * pressureWidthScale(pointPressure(point)))
-}
-
-function paintVariableStroke(g, layer, W, H, widthScale = 1) {
-  const pts = layer.points
-  if (!pts || !pts.length) return
-  g.save()
-  g.strokeStyle = layer.color || '#2B2A33'
-  g.fillStyle = layer.color || '#2B2A33'
-  g.lineCap = 'round'
-  g.lineJoin = 'round'
-  if (pts.length === 1) {
-    const r = strokePxWidth(layer, pts[0], W, widthScale) / 2
-    g.beginPath()
-    g.arc(pts[0][0] * W, pts[0][1] * H, r, 0, Math.PI * 2)
-    g.fill()
-    g.restore()
-    return
-  }
-  // 无压感数据：一条定宽 stroke，兼容旧笔迹且更省
-  const hasPressure = pts.some((p) => p && p[2] != null)
-  if (!hasPressure) {
-    g.lineWidth = Math.max(1, (layer.width || 0.004) * widthScale * W)
-    g.beginPath()
-    g.moveTo(pts[0][0] * W, pts[0][1] * H)
-    for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0] * W, pts[i][1] * H)
-    g.stroke()
-    g.restore()
-    return
-  }
-  for (let i = 1; i < pts.length; i++) {
-    const a = pts[i - 1]
-    const b = pts[i]
-    g.lineWidth = (strokePxWidth(layer, a, W, widthScale) + strokePxWidth(layer, b, W, widthScale)) / 2
-    g.beginPath()
-    g.moveTo(a[0] * W, a[1] * H)
-    g.lineTo(b[0] * W, b[1] * H)
-    g.stroke()
-  }
-  g.restore()
-}
-
-/** 覆盖层画笔（坐标已是画布 0–1） */
+/** 覆盖层 / 纸面烘焙画笔（坐标 0–1）；按 layer.brush 走预设手感 */
 export function paintStrokeOnCtx(g, layer, W, H, widthScale = 1) {
-  if (!layer || !layer.points || !layer.points.length) return
-  paintVariableStroke(g, layer, W, H, widthScale)
+  paintBrushStroke(g, layer, W, H, widthScale)
 }
 
 /**
@@ -789,7 +747,7 @@ function drawSpreadTextOnPage(g, layer, W, H, side) {
 }
 
 function drawStroke(g, layer, W, H) {
-  paintVariableStroke(g, layer, W, H, 1)
+  paintBrushStroke(g, layer, W, H, 1)
 }
 
 function drawTextbox(g, layer, W, H) {
