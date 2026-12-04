@@ -1,5 +1,5 @@
 <template>
-  <div class="diary-page" @contextmenu.prevent>
+  <div ref="diaryPageRef" class="diary-page" @contextmenu.prevent>
     <header class="diary-header">
       <button type="button" class="back-btn" title="返回" @click="goBack">
         <el-icon :size="20"><ArrowLeft /></el-icon>
@@ -73,6 +73,30 @@
 
         <span class="tool-sep" aria-hidden="true" />
 
+        <div class="zoom-wrap" title="放大画布 · Ctrl+滚轮 · Ctrl+0 复位">
+          <button
+            type="button"
+            class="tool-btn zoom-btn"
+            :disabled="viewZoom <= ZOOM_STEPS[0]"
+            @click="zoomOut"
+          >
+            −
+          </button>
+          <button type="button" class="tool-btn zoom-label" @click="zoomReset" :title="'当前 ' + zoomPercent + '%'">
+            {{ zoomPercent }}%
+          </button>
+          <button
+            type="button"
+            class="tool-btn zoom-btn"
+            :disabled="viewZoom >= ZOOM_STEPS[ZOOM_STEPS.length - 1]"
+            @click="zoomIn"
+          >
+            +
+          </button>
+        </div>
+
+        <span class="tool-sep" aria-hidden="true" />
+
         <el-dropdown trigger="click" :disabled="exporting" @command="onExport">
           <button type="button" class="tool-btn export-btn" :disabled="exporting" title="导出日记">
             {{ exporting ? '导出中…' : '导出' }}
@@ -87,7 +111,7 @@
       </div>
     </header>
 
-    <div class="diary-body">
+    <div ref="diaryBodyRef" class="diary-body">
       <HobonichiBook
         v-if="ready"
         ref="bookRef"
@@ -101,6 +125,7 @@
         :pen-width="penWidth"
         :brush-id="brushId"
         :page-contents="pageContents"
+        :view-zoom="viewZoom"
         @change="onBookChange"
         @need-pages="onNeedPages"
         @update-content="onUpdateContent"
@@ -159,6 +184,8 @@ const { proxy } = getCurrentInstance()
 const year = new Date().getFullYear()
 const book = ref(null)
 const bookRef = ref(null)
+const diaryBodyRef = ref(null)
+const diaryPageRef = ref(null)
 const ready = ref(false)
 const tool = ref('turn')
 const inkColor = ref('#2B2A33')
@@ -167,6 +194,55 @@ const textFontFamily = ref('JingXiaopeng')
 const penWidthUi = ref(4)
 const brushPresets = BRUSH_PRESETS
 const brushId = ref('pen')
+
+const ZOOM_STEPS = [1, 1.25, 1.5, 2]
+const ZOOM_STORE_KEY = 'album.diary.viewZoom'
+const viewZoom = ref(1)
+try {
+  const saved = Number(localStorage.getItem(ZOOM_STORE_KEY))
+  if (ZOOM_STEPS.includes(saved)) viewZoom.value = saved
+} catch { /* ignore */ }
+const zoomPercent = computed(() => Math.round(viewZoom.value * 100))
+
+function setViewZoom(z) {
+  const next = ZOOM_STEPS.includes(z)
+    ? z
+    : ZOOM_STEPS.reduce((best, s) => (Math.abs(s - z) < Math.abs(best - z) ? s : best), 1)
+  viewZoom.value = next
+  try {
+    localStorage.setItem(ZOOM_STORE_KEY, String(next))
+  } catch { /* ignore */ }
+}
+function zoomIn() {
+  const i = ZOOM_STEPS.indexOf(viewZoom.value)
+  setViewZoom(ZOOM_STEPS[Math.min(ZOOM_STEPS.length - 1, (i < 0 ? 0 : i) + 1)])
+}
+function zoomOut() {
+  const i = ZOOM_STEPS.indexOf(viewZoom.value)
+  setViewZoom(ZOOM_STEPS[Math.max(0, (i < 0 ? 0 : i) - 1)])
+}
+function zoomReset() {
+  setViewZoom(1)
+}
+function onDiaryWheel(e) {
+  if (!e.ctrlKey && !e.metaKey) return
+  e.preventDefault()
+  if (e.deltaY < 0) zoomIn()
+  else if (e.deltaY > 0) zoomOut()
+}
+function onDiaryKeyZoom(e) {
+  if (!(e.ctrlKey || e.metaKey)) return
+  if (e.key === '0') {
+    e.preventDefault()
+    zoomReset()
+  } else if (e.key === '=' || e.key === '+') {
+    e.preventDefault()
+    zoomIn()
+  } else if (e.key === '-') {
+    e.preventDefault()
+    zoomOut()
+  }
+}
 
 const textFontCss = computed(() => {
   const hit = textFonts.find((f) => f.id === textFontFamily.value)
@@ -448,11 +524,19 @@ onMounted(() => {
     // 失败只打控制台，避免一进页就弹「请硬刷新」（多为 check 误判或路径暂不可用）
   })
   bootstrap()
+  window.addEventListener('keydown', onDiaryKeyZoom)
+  // 绑在整页，避免只在 body 空白处才能 Ctrl+滚轮
+  const zoomEl = diaryPageRef.value || diaryBodyRef.value
+  zoomEl?.addEventListener('wheel', onDiaryWheel, { passive: false })
+  onDiaryWheel._el = zoomEl
 })
 
 onUnmounted(() => {
   flushAll()
   paintMain('')
+  window.removeEventListener('keydown', onDiaryKeyZoom)
+  onDiaryWheel._el?.removeEventListener('wheel', onDiaryWheel)
+  onDiaryWheel._el = null
 })
 </script>
 
@@ -529,6 +613,30 @@ onUnmounted(() => {
   height: 18px;
   margin: 0 4px;
   background: rgba(62, 52, 38, 0.14);
+}
+
+.zoom-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.zoom-btn {
+  min-width: 28px;
+  padding: 6px 8px;
+  font-size: 16px;
+  line-height: 1;
+  &:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+}
+
+.zoom-label {
+  min-width: 48px;
+  padding: 6px 6px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
 }
 
 .color-wrap {

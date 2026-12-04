@@ -16,7 +16,14 @@
     <div class="desk" aria-hidden="true" />
     <div class="vignette" aria-hidden="true" />
 
-    <div ref="bookAreaRef" class="book-area">
+    <div
+      ref="bookAreaRef"
+      class="book-area"
+      :class="{ zoomed: viewZoom > 1.01 }"
+      @pointerdown.capture="onPanPointerDown"
+      @auxclick.capture.prevent="onPanAuxClick"
+      @wheel="onAreaWheel"
+    >
       <button
         type="button"
         class="side-nav side-nav-prev"
@@ -25,7 +32,11 @@
         @click.stop="prev"
       >‹</button>
 
-      <div class="book-wrap" :style="bookStyle">
+      <div
+        class="book-wrap"
+        :class="{ panning: !!panDrag }"
+        :style="bookWrapStyle"
+      >
         <div class="book-shadow" :class="{ open: spread > 0.3 }" />
         <canvas ref="bookRef" class="book-canvas" />
         <canvas
@@ -77,6 +88,13 @@
         <span>{{ hintText }}</span>
         <span class="sep">·</span>
         <span>{{ progressText }}</span>
+      </div>
+      <div class="key-hints" aria-label="快捷键">
+        <span class="key-chip"><kbd>←</kbd><kbd>→</kbd> 翻页</span>
+        <span class="key-chip"><kbd>Ctrl</kbd> + 滚轮 缩放</span>
+        <span class="key-chip"><kbd>Ctrl</kbd> + <kbd>0</kbd> 复位</span>
+        <span class="key-chip"><kbd>空格</kbd> / 中键 拖动画布</span>
+        <span class="key-chip"><kbd>+</kbd><kbd>−</kbd> 工具栏缩放</span>
       </div>
     </div>
 
@@ -141,7 +159,9 @@ const props = defineProps({
   /** 画笔预设 id */
   brushId: { type: String, default: 'pen' },
   /** Map 或普通对象：pageNo -> content */
-  pageContents: { type: [Map, Object], default: () => new Map() }
+  pageContents: { type: [Map, Object], default: () => new Map() },
+  /** 视口缩放：1 / 1.25 / 1.5 / 2，不改烘焙分辨率 */
+  viewZoom: { type: Number, default: 1 }
 })
 
 const emit = defineEmits([
@@ -150,7 +170,8 @@ const emit = defineEmits([
   'need-pages',
   'request-import',
   'edit-ticket',
-  'text-select'
+  'text-select',
+  'update:viewZoom'
 ])
 
 const stageRef = ref(null)
@@ -163,6 +184,10 @@ const index = ref(0)
 const drag = ref(null)
 const coverOpen = ref(0)
 const animBusy = ref(false)
+/** 视口平移（放大后拖动画布） */
+const pan = ref({ x: 0, y: 0 })
+const panDrag = ref(null)
+const spaceHeld = ref(false)
 /** 当前翻页方向：true=往后翻(保留左页 HTML)，false=往前翻(保留右页) */
 const turnFwd = ref(null)
 const overlayRects = ref({
@@ -271,6 +296,21 @@ const progressText = computed(() => {
   return `${pageNo} / ${total}`
 })
 
+const viewZoom = computed(() => {
+  const z = Number(props.viewZoom) || 1
+  return Math.min(2.5, Math.max(1, z))
+})
+
+const bookWrapStyle = computed(() => {
+  const z = viewZoom.value * (inspectItem.value ? 0.965 : 1)
+  const { x, y } = pan.value
+  return {
+    width: `${bookSize.value.w}px`,
+    height: `${bookSize.value.h}px`,
+    transform: `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${z})`
+  }
+})
+
 const hintText = computed(() => {
   if (index.value === 0) return '拖封面右下角或按 → 打开'
   if (inspectItem.value?.kind === 'ticket') return '拖动看正反面 · 滚轮放大 · 点击空白放回'
@@ -282,15 +322,75 @@ const hintText = computed(() => {
   if (props.tool === 'tape') return '拖出美纹纸 · 压住的固定 · 盖在上面的仍可拿起'
   if (props.tool === 'ticket') return '点空白放置 · 拖动位置 · 双击拿起 · 齿轮编辑'
   if (props.tool === 'eraser') return '擦除笔画、文字、贴图、美纹纸或车票'
-  return '拖页角翻页 · ← →'
+  return '拖页角翻页'
 })
 
 const ariaLabel = computed(() => `${props.coverTitle}。${hintText.value}`)
 
-const bookStyle = computed(() => ({
-  width: `${bookSize.value.w}px`,
-  height: `${bookSize.value.h}px`
-}))
+function clampPan(x, y, zoom = viewZoom.value) {
+  if (zoom <= 1.01) return { x: 0, y: 0 }
+  const bw = bookSize.value.w || 1
+  const bh = bookSize.value.h || 1
+  // 放大后允许拖出约半个可视余量，避免画布逃出屏幕
+  const maxX = Math.max(40, (bw * (zoom - 1)) / 2 + 80)
+  const maxY = Math.max(40, (bh * (zoom - 1)) / 2 + 60)
+  return {
+    x: Math.min(maxX, Math.max(-maxX, x)),
+    y: Math.min(maxY, Math.max(-maxY, y))
+  }
+}
+
+function resetPan() {
+  pan.value = { x: 0, y: 0 }
+}
+
+function onPanAuxClick(e) {
+  // 放大时禁止中键默认「自动滚动」
+  if (viewZoom.value > 1.01 && e.button === 1) e.preventDefault()
+}
+
+function onPanPointerDown(e) {
+  if (viewZoom.value <= 1.01 || inspectItem.value) return
+  // 中键 / Alt / 空格：拖动画布（capture，避免被书写层吃掉）
+  const wantPan = e.button === 1 || e.altKey || spaceHeld.value
+  if (!wantPan) return
+  e.preventDefault()
+  e.stopPropagation()
+  panDrag.value = {
+    id: e.pointerId,
+    x0: e.clientX,
+    y0: e.clientY,
+    ox: pan.value.x,
+    oy: pan.value.y
+  }
+  try {
+    bookAreaRef.value?.setPointerCapture?.(e.pointerId)
+  } catch { /* ignore */ }
+  window.addEventListener('pointermove', onPanPointerMove)
+  window.addEventListener('pointerup', onPanPointerUp)
+  window.addEventListener('pointercancel', onPanPointerUp)
+}
+
+function onPanPointerMove(e) {
+  const d = panDrag.value
+  if (!d || (e.pointerId != null && e.pointerId !== d.id)) return
+  pan.value = clampPan(d.ox + (e.clientX - d.x0), d.oy + (e.clientY - d.y0))
+}
+
+function onPanPointerUp(e) {
+  if (panDrag.value && e?.pointerId != null && e.pointerId !== panDrag.value.id) return
+  panDrag.value = null
+  window.removeEventListener('pointermove', onPanPointerMove)
+  window.removeEventListener('pointerup', onPanPointerUp)
+  window.removeEventListener('pointercancel', onPanPointerUp)
+}
+
+function onAreaWheel(e) {
+  // Ctrl+滚轮由外层日记页统一处理缩放；此处仅在放大时支持滚轮轻移
+  if (e.ctrlKey || e.metaKey) return
+  if (viewZoom.value <= 1.01) return
+  pan.value = clampPan(pan.value.x - e.deltaX, pan.value.y - e.deltaY)
+}
 
 const spreadPages = computed(() =>
   spreadPageNos(index.value, (props.pages || []).length)
@@ -706,13 +806,26 @@ function onKey(e) {
   if (props.tool !== 'turn' && index.value > 0) return
   if (inspectItem.value) return
   const k = e.key
-  if (k === 'ArrowRight' || k === 'PageDown' || (k === ' ' && !e.shiftKey)) {
+  // 放大时空格留给拖动画布
+  const spaceTurn = k === ' ' && viewZoom.value <= 1.01
+  if (k === 'ArrowRight' || k === 'PageDown' || (spaceTurn && !e.shiftKey)) {
     e.preventDefault()
     next()
-  } else if (k === 'ArrowLeft' || k === 'PageUp' || (k === ' ' && e.shiftKey)) {
+  } else if (k === 'ArrowLeft' || k === 'PageUp' || (spaceTurn && e.shiftKey)) {
     e.preventDefault()
     prev()
   }
+}
+
+function onSpaceDown(e) {
+  if (e.code !== 'Space' || e.repeat) return
+  if (e.target && (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) return
+  spaceHeld.value = true
+  if (viewZoom.value > 1.01) e.preventDefault()
+}
+
+function onSpaceUp(e) {
+  if (e.code === 'Space') spaceHeld.value = false
 }
 
 function localPoint(e) {
@@ -969,7 +1082,8 @@ function onPointerMove(e) {
   const t = performance.now()
   const dx = e.clientX - d.startX
   // 回翻跨度略短，减少「拖很远仍过不了中线」
-  const span = Math.max(120, bookSize.value.w * (d.fwd ? 0.42 : 0.36))
+  // 按视觉宽度折算，放大后拖页手感与所见一致
+  const span = Math.max(120, bookSize.value.w * viewZoom.value * (d.fwd ? 0.42 : 0.36))
   let p
   if (d.fwd) p = clamp(-dx / span, 0, 1)
   else p = clamp(dx / span, 0, 1)
@@ -1116,12 +1230,19 @@ watch(drag, (d) => {
   if (!d && !animBusy.value) turnFwd.value = null
 })
 
+watch(viewZoom, (z, prev) => {
+  if (z <= 1.01) resetPan()
+  else if (prev && prev > 1.01) pan.value = clampPan(pan.value.x, pan.value.y, z)
+})
+
 onMounted(() => {
   reducedMotion.value = window.matchMedia('(prefers-reduced-motion: reduce)').matches
   index.value = Math.max(0, Math.min(props.initialIndex, leavesMeta.value.length))
   syncUnits()
   resize()
   window.addEventListener('resize', resize)
+  window.addEventListener('keydown', onSpaceDown)
+  window.addEventListener('keyup', onSpaceUp)
   nextTick(() => {
     stageRef.value?.focus?.({ preventScroll: true })
     resize()
@@ -1142,6 +1263,9 @@ onMounted(() => {
 onUnmounted(() => {
   cancelAnimationFrame(raf)
   window.removeEventListener('resize', resize)
+  window.removeEventListener('keydown', onSpaceDown)
+  window.removeEventListener('keyup', onSpaceUp)
+  onPanPointerUp({})
   areaObserver?.disconnect()
   areaObserver = null
   engine = null
@@ -1189,6 +1313,13 @@ defineExpose({ next, prev, index, spreadPages, rebakeVisible })
   z-index: 1;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
+  &.zoomed {
+    cursor: grab;
+  }
+  &.zoomed:has(.book-wrap.panning) {
+    cursor: grabbing;
+  }
 }
 
 .side-nav {
@@ -1244,9 +1375,12 @@ defineExpose({ next, prev, index, spreadPages, rebakeVisible })
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
-  transition:
-    filter 0.45s ease,
-    transform 0.45s cubic-bezier(0.22, 0.61, 0.24, 1);
+  transform-origin: center center;
+  will-change: transform;
+  transition: filter 0.45s ease;
+  &.panning {
+    transition: none;
+  }
   &::before {
     content: '';
     display: block;
@@ -1255,10 +1389,9 @@ defineExpose({ next, prev, index, spreadPages, rebakeVisible })
   }
 }
 
-/* 拿起物品时：日记本退后、略虚，形成视差景深 */
+/* 拿起物品时：日记本退后、略虚（缩放在 inline style 里乘 0.965） */
 .hobo-stage.inspecting .book-wrap {
   filter: blur(2.4px) brightness(0.78) saturate(0.88);
-  transform: translate(-50%, -50%) scale(0.965);
   pointer-events: none;
 }
 
@@ -1344,9 +1477,11 @@ defineExpose({ next, prev, index, spreadPages, rebakeVisible })
   z-index: 2;
   flex: none;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 6px 12px calc(8px + env(safe-area-inset-bottom));
+  gap: 6px;
+  padding: 6px 12px calc(10px + env(safe-area-inset-bottom));
   pointer-events: none;
 }
 
@@ -1356,5 +1491,50 @@ defineExpose({ next, prev, index, spreadPages, rebakeVisible })
   letter-spacing: 0.06em;
   color: rgba(62, 52, 38, 0.52);
   .sep { margin: 0 8px; opacity: 0.4; }
+}
+
+.key-hints {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  max-width: min(920px, 96vw);
+}
+
+.key-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: 'Jost', 'Zen Kaku Gothic New', 'Noto Sans SC', sans-serif;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: rgba(62, 52, 38, 0.42);
+  white-space: nowrap;
+
+  kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.35em;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid rgba(62, 52, 38, 0.14);
+    background: rgba(255, 252, 245, 0.72);
+    box-shadow: 0 1px 0 rgba(62, 52, 38, 0.08);
+    color: rgba(62, 52, 38, 0.62);
+    font-family: inherit;
+    font-size: 10px;
+    line-height: 1.35;
+  }
+}
+
+@media (max-width: 720px) {
+  .key-hints {
+    gap: 6px 8px;
+  }
+  .key-chip {
+    font-size: 10px;
+  }
 }
 </style>
