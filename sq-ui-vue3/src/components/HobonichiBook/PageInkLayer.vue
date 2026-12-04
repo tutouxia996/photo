@@ -4,6 +4,12 @@
     :class="[`tool-${tool}`, { active: enabled, spread: isSpread }]"
     :style="wrapStyle"
   >
+    <!-- WebGL 笔迹层：书写/橡皮时显示；翻页走 inkRaster 烘焙贴图 -->
+    <canvas
+      ref="glRef"
+      class="ink-gl"
+      :class="{ active: tool === 'eraser' || glDrawing || glErasing }"
+    />
     <canvas
       ref="drawRef"
       class="ink-draw"
@@ -241,6 +247,8 @@ import {
   tapePinsLayer
 } from './pageContent.js'
 import { densifyStrokePoints, getBrushPreset } from './brushPresets.js'
+import { findInkRaster, loadInkImage, upsertInkRaster, warmInkCache } from './inkRaster.js'
+import { WebGLBrushEngine } from './webglBrushEngine.js'
 import { JING_FONT_ID, ensureDiaryFonts } from './diaryFonts.js'
 import {
   clampTapePosition,
@@ -308,6 +316,11 @@ const emit = defineEmits([
 ])
 
 const drawRef = ref(null)
+const glRef = ref(null)
+/** @type {import('vue').Ref<InstanceType<typeof WebGLBrushEngine>|null>} */
+const glEngine = ref(null)
+const glDrawing = ref(false)
+const glErasing = ref(false)
 const selectedId = ref(null)
 const drafting = ref(null)
 const draftingTape = ref(null)
@@ -927,19 +940,101 @@ function inkCssSize() {
   }
 }
 
+function inkSpace() {
+  return isSpread.value ? 'spread' : 'page'
+}
+
+function ensureGlEngine() {
+  const cv = glRef.value
+  if (!cv) return null
+  if (!glEngine.value) {
+    try {
+      glEngine.value = new WebGLBrushEngine(cv)
+    } catch (e) {
+      console.warn('[diary] WebGL brush unavailable, fallback 2d', e)
+      return null
+    }
+  }
+  return glEngine.value
+}
+
+function syncGlBrushParams(engine) {
+  if (!engine) return
+  engine.setBrush(props.brushId || 'pen')
+  engine.setColor(props.color)
+  // 画笔：纸面已有 inkRaster，GL 只叠当前笔；橡皮：要看完整 accum
+  engine.liveMode = props.tool === 'pen' ? 'stroke' : 'full'
+  const { w } = inkCssSize()
+  const widthNorm = isSpread.value ? (props.penWidth || 0.008) * 0.5 : props.penWidth || 0.008
+  // 半径 ≈ 线宽的一半；再乘全局加粗，避免整体过细（各笔 widthMul 仍保留相对差）
+  const GLOBAL_SIZE = 1.35
+  engine.setBaseRadiusPx(Math.max(2.8, widthNorm * w * 0.55 * GLOBAL_SIZE))
+}
+
+async function reloadGlAccum() {
+  const engine = ensureGlEngine()
+  if (!engine) return
+  const space = inkSpace()
+  const layers = viewLayers.value || []
+  const ink = layers.find((l) => l && l.type === 'inkRaster' && (l.space === space || (!l.space && space === 'page')))
+    || findInkRaster(
+      isSpread.value ? (props.leftContent?.layers || []) : (hostContent.value?.layers || []),
+      space
+    )
+  if (!ink?.src) {
+    engine.clearAccum()
+    engine.present()
+    return
+  }
+  const img = await loadInkImage(ink.src)
+  if (img) engine.loadAccumFromImage(img)
+  else {
+    engine.clearAccum()
+    engine.present()
+  }
+}
+
+function commitGlInkRaster() {
+  const engine = glEngine.value
+  if (!engine) return
+  const src = engine.exportAccumDataUrl(1024)
+  const space = inkSpace()
+  // 先预热图片缓存，再 emit；翻页 bake 才能同步 drawImage
+  warmInkCache(src).then(() => {
+    if (isSpread.value) {
+      const leftLayers = upsertInkRaster(clonePageLayers(props.leftContent), { src, space: 'spread' })
+      emitPage(props.leftPageNo, leftLayers)
+      const rightLayers = (clonePageLayers(props.rightContent) || []).filter(
+        (l) => !(l && l.type === 'inkRaster')
+      )
+      if (props.rightPageNo) emitPage(props.rightPageNo, rightLayers)
+      return
+    }
+    const layers = upsertInkRaster(clonePageLayers(hostContent.value), { src, space: 'page' })
+    emitPage(hostPageNo.value, layers)
+  })
+}
+
 function syncCanvasSize() {
   const cv = drawRef.value
-  if (!cv) return
   const { w, h } = inkCssSize()
   const dpr = Math.min(2, window.devicePixelRatio || 1)
-  const bw = Math.max(1, Math.round(w * dpr))
-  const bh = Math.max(1, Math.round(h * dpr))
-  if (cv.width !== bw || cv.height !== bh) {
-    cv.width = bw
-    cv.height = bh
+  if (cv) {
+    const bw = Math.max(1, Math.round(w * dpr))
+    const bh = Math.max(1, Math.round(h * dpr))
+    if (cv.width !== bw || cv.height !== bh) {
+      cv.width = bw
+      cv.height = bh
+    }
+    cv.style.width = `${w}px`
+    cv.style.height = `${h}px`
   }
-  cv.style.width = `${w}px`
-  cv.style.height = `${h}px`
+  const engine = ensureGlEngine()
+  if (engine) {
+    engine.resize(w, h, dpr)
+    syncGlBrushParams(engine)
+    reloadGlAccum()
+  }
   redrawInk()
 }
 
@@ -951,7 +1046,7 @@ function redrawInk() {
   const dpr = Math.min(2, window.devicePixelRatio || 1)
   g.setTransform(dpr, 0, 0, dpr, 0, 0)
   g.clearRect(0, 0, w, h)
-  // 仅画笔/橡皮工具用 HTML 笔迹；翻页工具走纸面烘焙，避免压住贴图
+  // 画笔/橡皮：inkRaster 由 WebGL accum 显示；这里只补旧版矢量 stroke
   const strokeOnHtml = props.previewStrokes && (props.tool === 'pen' || props.tool === 'eraser')
   if (strokeOnHtml) {
     for (const layer of viewLayers.value) {
@@ -960,10 +1055,13 @@ function redrawInk() {
       }
     }
   }
-  const d = drafting.value
-  if (!d || !d.points || !d.points.length) return
-  const showW = isSpread.value ? (d.width || props.penWidth) * 0.5 : (d.width || props.penWidth)
-  paintStrokeOnCtx(g, { ...d, width: showW }, w, h, 1)
+  // 无 WebGL 时的回退：仍用 2D 画当前草稿
+  if (!glEngine.value) {
+    const d = drafting.value
+    if (!d || !d.points || !d.points.length) return
+    const showW = isSpread.value ? (d.width || props.penWidth) * 0.5 : (d.width || props.penWidth)
+    paintStrokeOnCtx(g, { ...d, width: showW }, w, h, 1)
+  }
 }
 
 function readPressure(e) {
@@ -1078,9 +1176,17 @@ function onDrawDown(e) {
   if (props.tool === 'eraser') {
     erasing.value = {
       id: e.pointerId,
-      removed: new Set()
+      removed: new Set(),
+      inkDirty: false
     }
     eraseAtPoint(p.x, p.y, erasing.value.removed)
+    const engine = ensureGlEngine()
+    if (engine) {
+      syncGlBrushParams(engine)
+      engine.eraseAt(p.x, p.y, isSpread.value ? 0.016 : 0.02)
+      erasing.value.inkDirty = true
+      glErasing.value = true
+    }
     try {
       drawRef.value?.setPointerCapture?.(e.pointerId)
     } catch { /* ignore */ }
@@ -1120,19 +1226,27 @@ function onDrawDown(e) {
   }
 
   if (props.tool === 'pen') {
-    drafting.value = {
-      id: newId('s'),
-      type: 'stroke',
-      tool: 'pen',
-      brush: props.brushId || 'pen',
-      color: props.color,
-      width: props.penWidth,
-      points: [[p.x, p.y, p.pressure]]
+    const engine = ensureGlEngine()
+    if (engine) {
+      syncGlBrushParams(engine)
+      glDrawing.value = true
+      drafting.value = null
+      engine.beginStroke(p.x, p.y, p.pressure ?? 0.5)
+    } else {
+      drafting.value = {
+        id: newId('s'),
+        type: 'stroke',
+        tool: 'pen',
+        brush: props.brushId || 'pen',
+        color: props.color,
+        width: props.penWidth,
+        points: [[p.x, p.y, p.pressure]]
+      }
+      redrawInk()
     }
     try {
       drawRef.value?.setPointerCapture?.(e.pointerId)
     } catch { /* ignore */ }
-    redrawInk()
     e.preventDefault()
     e.stopPropagation()
     return
@@ -1202,6 +1316,10 @@ function onDrawMove(e) {
   if (erasing.value && (e.pointerId == null || e.pointerId === erasing.value.id)) {
     const p = localNorm(e)
     eraseAtPoint(p.x, p.y, erasing.value.removed)
+    if (glEngine.value) {
+      glEngine.value.eraseAt(p.x, p.y, isSpread.value ? 0.016 : 0.02)
+      erasing.value.inkDirty = true
+    }
     return
   }
   if (draftingTape.value && (e.pointerId == null || e.pointerId === draftingTape.value.pointerId)) {
@@ -1210,6 +1328,23 @@ function onDrawMove(e) {
     const thick = d.h || defaultTapeThick(isSpread.value)
     const geo = tapeFromDrag(d.x0, d.y0, p.x, p.y, thick)
     draftingTape.value = { ...d, ...geo }
+    return
+  }
+  if (glDrawing.value && glEngine.value) {
+    // 合并 coalesced 采样，整段只 present 一次，减轻书写卡顿
+    const engine = glEngine.value
+    const coalesced =
+      typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null
+    if (coalesced && coalesced.length > 1) {
+      const last = coalesced.length - 1
+      for (let i = 0; i < coalesced.length; i++) {
+        const p = localNorm(coalesced[i])
+        engine.moveStroke(p.x, p.y, p.pressure ?? 0.5, i === last)
+      }
+    } else {
+      const p = localNorm(e)
+      engine.moveStroke(p.x, p.y, p.pressure ?? 0.5)
+    }
     return
   }
   if (!drafting.value) return
@@ -1227,7 +1362,10 @@ function onDrawMove(e) {
 function onDrawUp(e) {
   if (erasing.value) {
     if (e?.pointerId != null && e.pointerId !== erasing.value.id) return
+    const dirty = erasing.value.inkDirty
     erasing.value = null
+    glErasing.value = false
+    if (dirty && glEngine.value) commitGlInkRaster()
     return
   }
   if (draftingTape.value) {
@@ -1245,6 +1383,11 @@ function onDrawUp(e) {
       clip: d.clip
     })
     selectedId.value = d.id
+    return
+  }
+  if (glDrawing.value && glEngine.value) {
+    glDrawing.value = false
+    if (glEngine.value.endStroke()) commitGlInkRaster()
     return
   }
   const d = drafting.value
@@ -2001,8 +2144,13 @@ watch(() => [props.rect.w, props.rect.h], () => syncCanvasSize(), { immediate: t
 watch(
   () => [props.leftContent, props.rightContent, props.content, props.previewStrokes],
   () => {
+    if (glDrawing.value || glErasing.value) {
+      redrawInk()
+      return
+    }
     drafting.value = null
     redrawInk()
+    reloadGlAccum()
   },
   { deep: true }
 )
@@ -2010,6 +2158,8 @@ watch(
   () => [props.leftPageNo, props.rightPageNo, props.pageNo],
   () => {
     drafting.value = null
+    glDrawing.value = false
+    glErasing.value = false
     nextTick(() => syncCanvasSize())
   }
 )
@@ -2025,7 +2175,23 @@ watch(
         active.blur()
       }
     }
+    if (prev === 'pen' && tool !== 'pen' && glDrawing.value && glEngine.value) {
+      glDrawing.value = false
+      glEngine.value.cancelStroke()
+    }
     redrawInk()
+    if (tool === 'pen' || tool === 'eraser') {
+      syncGlBrushParams(glEngine.value)
+      reloadGlAccum()
+    }
+  }
+)
+
+watch(
+  () => [props.brushId, props.penWidth, props.color],
+  () => {
+    syncGlBrushParams(glEngine.value)
+    if (props.tool === 'text' && props.color) applyColorToSelectedTextbox(props.color)
   }
 )
 
@@ -2035,14 +2201,6 @@ watch(
     if (props.tool !== 'text' || !fam) return
     if (!textboxes.value.length) return
     ensureDiaryFonts().finally(() => applyFontToAllTextboxes(fam))
-  }
-)
-
-watch(
-  () => props.color,
-  (c) => {
-    if (props.tool !== 'text' || !c) return
-    applyColorToSelectedTextbox(c)
   }
 )
 
@@ -2059,6 +2217,12 @@ onUnmounted(() => {
   erasing.value = null
   drafting.value = null
   draftingTape.value = null
+  glDrawing.value = false
+  glErasing.value = false
+  if (glEngine.value) {
+    glEngine.value.dispose()
+    glEngine.value = null
+  }
   onDragEnd()
   onResizeEnd()
 })
@@ -2077,6 +2241,7 @@ onUnmounted(() => {
 /* 未激活时必须让子元素也不拦截事件，否则挡翻页拖动 */
 .ink-layer:not(.active),
 .ink-layer:not(.active) .ink-draw,
+.ink-layer:not(.active) .ink-gl,
 .ink-layer:not(.active) .text-box,
 .ink-layer:not(.active) .media-box,
 .ink-layer:not(.active) .ticket-box {
@@ -2087,6 +2252,23 @@ onUnmounted(() => {
   z-index: 6;
 }
 
+.ink-gl {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0;
+  /* 翻页时隐藏，纸面 bake 的 inkRaster 负责显示 */
+  transition: opacity 0.05s linear;
+}
+
+.ink-gl.active {
+  opacity: 1;
+}
+
 .ink-draw {
   position: absolute;
   inset: 0;
@@ -2094,6 +2276,7 @@ onUnmounted(() => {
   height: 100%;
   display: block;
   touch-action: none;
+  z-index: 2;
 }
 
 .tool-pen .ink-draw {

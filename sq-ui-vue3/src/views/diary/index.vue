@@ -164,7 +164,7 @@ const tool = ref('turn')
 const inkColor = ref('#2B2A33')
 const textFonts = DIARY_TEXT_FONTS
 const textFontFamily = ref('JingXiaopeng')
-const penWidthUi = ref(3)
+const penWidthUi = ref(4)
 const brushPresets = BRUSH_PRESETS
 const brushId = ref('pen')
 
@@ -182,12 +182,12 @@ const exporting = ref(false)
 const tools = [
   { id: 'view', label: '查看', tip: '拿起查看：点击相片/纸条/物品 · 双击翻转背面' },
   { id: 'turn', label: '翻页', tip: '仅翻页：拖页角或按 ← →' },
-  { id: 'pen', label: '画笔', tip: '书写：钢笔/铅笔/马克笔/软笔/荧光笔' },
+  { id: 'pen', label: '画笔', tip: '钢笔/铅笔/马克笔/软笔/荧光笔/水彩/炭笔/油画；扁笔与油画会跟笔触方向转' },
   { id: 'text', label: '文字', tip: '仅文字：点击放置文字框' },
   { id: 'media', label: '图片', tip: '仅贴图：拖动缩放；再点本按钮或点空白可导入' },
   { id: 'tape', label: '美纹纸', tip: '拖出胶条：压在胶条下的图/卡片会固定；盖在上面且无胶条的仍可拿起' },
   { id: 'ticket', label: '火车票', tip: '点空白放置；拖动位置；双击拿起查看；点齿轮编辑票面' },
-  { id: 'eraser', label: '橡皮', tip: '仅擦除：点击删除笔画/文字/贴图/美纹纸/车票' }
+  { id: 'eraser', label: '橡皮', tip: '擦笔迹或点击删除文字/贴图/美纹纸/车票' }
 ]
 
 const {
@@ -203,7 +203,7 @@ const sheetPages = computed(() => {
   return Array.from({ length: n }, (_, i) => ({ id: i + 1 }))
 })
 
-const penWidth = computed(() => 0.0015 + penWidthUi.value * 0.0012)
+const penWidth = computed(() => 0.0038 + penWidthUi.value * 0.0024)
 
 function setTool(id) {
   if (tool.value !== id) {

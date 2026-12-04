@@ -276,7 +276,7 @@ const hintText = computed(() => {
   if (inspectItem.value?.kind === 'ticket') return '拖动看正反面 · 滚轮放大 · 点击空白放回'
   if (inspectItem.value) return '双击翻转背面 · 点击空白放回'
   if (props.tool === 'view') return '点击相片 / 纸条 / 物品拿起查看'
-  if (props.tool === 'pen') return '在纸面上书写 · 可切换钢笔/铅笔/马克笔/软笔/荧光笔'
+  if (props.tool === 'pen') return '在纸面上书写 · 可切换钢笔/水彩/炭笔/油画等'
   if (props.tool === 'text') return '点击放置文字'
   if (props.tool === 'media') return '拖动贴图 · 右下角缩放 · 点空白导入'
   if (props.tool === 'tape') return '拖出美纹纸 · 压住的固定 · 盖在上面的仍可拿起'
@@ -316,10 +316,10 @@ function pageW() {
   return ((bookSize.value.contentW || bookSize.value.w) * dpr) / 2
 }
 
-/** 纸面贴图烘焙分辨率（约 1.5× 屏像素：胶条边缘够清，又不至于翻页卡顿） */
+/** 纸面贴图烘焙分辨率（约 1.25× 屏像素：够清，翻页少卡） */
 function facePixelSize() {
   const screen = window.devicePixelRatio || 1
-  const boost = Math.min(2.25, Math.max(screen * 1.5, screen))
+  const boost = Math.min(1.75, Math.max(screen * 1.25, screen))
   const w = Math.round(((bookSize.value.contentW || bookSize.value.w) * boost) / 2)
   const h = Math.round((bookSize.value.contentH || bookSize.value.h) * boost)
   return { w: Math.max(2, w), h: Math.max(2, h) }
@@ -418,7 +418,13 @@ function getContentFace(
   pageNo,
   W,
   H,
-  { skipTextbox = false, skipStroke = false, skipMedia = false, hideMediaId = null } = {}
+  {
+    skipTextbox = false,
+    skipStroke = false,
+    skipInk = false,
+    skipMedia = false,
+    hideMediaId = null
+  } = {}
 ) {
   const key = pageToFaceKey(pageNo)
   if (!key) return null
@@ -433,6 +439,7 @@ function getContentFace(
   paintLayers(c, contentOf(pageNo), {
     skipTextbox,
     skipStroke,
+    skipInk,
     skipMedia,
     hideMediaId,
     pageSide: side,
@@ -444,7 +451,13 @@ function getContentFace(
 
 function applyPageContent(
   pageNo,
-  { skipTextbox = false, skipStroke = false, skipMedia = false, hideMediaId = null } = {}
+  {
+    skipTextbox = false,
+    skipStroke = false,
+    skipInk = false,
+    skipMedia = false,
+    hideMediaId = null
+  } = {}
 ) {
   const { w: W, h: H } = facePixelSize()
   if (W < 2 || H < 2) return
@@ -458,12 +471,19 @@ function applyPageContent(
     }
     return
   }
-  const face = getContentFace(pageNo, W, H, { skipTextbox, skipStroke, skipMedia, hideMediaId })
+  const face = getContentFace(pageNo, W, H, {
+    skipTextbox,
+    skipStroke,
+    skipInk,
+    skipMedia,
+    hideMediaId
+  })
   if (!face) return
   faces[face.key] = face.canvas
+  // 仅跳过旧矢量 stroke 时仍算 full：inkRaster 已在纸面上，翻页可直接用
   bakeMode.set(
     pageNo,
-    skipMedia || skipStroke || skipTextbox || hideMediaId ? 'preview' : 'full'
+    skipMedia || skipInk || skipTextbox || hideMediaId ? 'preview' : 'full'
   )
   engine?.invalidateFace?.(face.key)
   units.forEach((U) => {
@@ -491,14 +511,17 @@ function rebakeVisible() {
    */
   let skipTextbox = false
   let skipStroke = false
+  let skipInk = false
   let skipMedia = false
   if (preview && tool !== 'turn') {
     skipTextbox = tool === 'text'
+    // 画笔：旧矢量 stroke 走 HTML；inkRaster 仍烘进纸面，翻页零重绘笔迹
     skipStroke = tool === 'pen' || tool === 'eraser'
+    skipInk = tool === 'eraser'
     skipMedia = tool === 'media' || tool === 'tape' || tool === 'ticket' || tool === 'view'
   }
-  if (left) applyPageContent(left, { skipTextbox, skipStroke, skipMedia, hideMediaId })
-  if (right) applyPageContent(right, { skipTextbox, skipStroke, skipMedia, hideMediaId })
+  if (left) applyPageContent(left, { skipTextbox, skipStroke, skipInk, skipMedia, hideMediaId })
+  if (right) applyPageContent(right, { skipTextbox, skipStroke, skipInk, skipMedia, hideMediaId })
 }
 
 function buildFaces() {
@@ -550,10 +573,15 @@ function buildFaces() {
   nos.forEach((n) => {
     if (pageHasDrawable(n)) {
       const onSpread = visible.has(n)
+      const tool = props.tool
       applyPageContent(n, {
-        skipTextbox: preview && onSpread && props.tool === 'text',
-        skipStroke: preview && onSpread,
-        skipMedia: preview && onSpread
+        skipTextbox: preview && onSpread && tool === 'text',
+        skipStroke: preview && onSpread && (tool === 'pen' || tool === 'eraser'),
+        skipInk: preview && onSpread && tool === 'eraser',
+        skipMedia:
+          preview &&
+          onSpread &&
+          (tool === 'media' || tool === 'tape' || tool === 'ticket' || tool === 'view')
       })
     }
   })
@@ -992,7 +1020,8 @@ function recomputeIndex() {
     // 跨半页只更新 index，绝不打断正在进行的 drag/auto/free 动画
     emit('change', i)
     emitNeedPages()
-    rebakeVisible()
+    // 翻页动画中禁止 rebake（会卡顿）；落地后 animBusy watch 会补烘
+    if (!drag.value && !isBusy()) rebakeVisible()
   }
 }
 
@@ -1031,8 +1060,20 @@ watch(leavesMeta, () => { syncUnits() })
 watch(
   () => props.pageContents,
   () => {
-    bakeMode.clear()
-    rebakeVisible()
+    // 只作废当前对开，避免每次落笔清空全书 bakeMode 导致翻页又全量重烘
+    const { left, right } = spreadPages.value
+    if (left) bakeMode.delete(left)
+    if (right) bakeMode.delete(right)
+    const partnerL = left ? partnerPageNo(left) : null
+    const partnerR = right ? partnerPageNo(right) : null
+    if (partnerL) bakeMode.delete(partnerL)
+    if (partnerR) bakeMode.delete(partnerR)
+    // 落到下一帧再烘，避免松笔当帧卡死
+    if (rebakeVisible._pending) return
+    rebakeVisible._pending = requestAnimationFrame(() => {
+      rebakeVisible._pending = 0
+      rebakeVisible()
+    })
   },
   { deep: true }
 )

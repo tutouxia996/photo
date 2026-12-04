@@ -15,6 +15,7 @@ import {
   resolveTextFontCss
 } from './diaryFonts.js'
 import { getBrushPreset, paintBrushStroke } from './brushPresets.js'
+import { drawInkRasterOnCtx, drawSpreadInkRasterOnPage } from './inkRaster.js'
 import { drawSpreadTapeOnPage, drawTapeLayerOnCtx } from './maskingTape.js'
 import {
   drawSpreadTicketOnPage,
@@ -193,7 +194,8 @@ export function serializeContent(content) {
 }
 
 export function hasContent(content) {
-  return !!(content && Array.isArray(content.layers) && content.layers.length)
+  if (!content || !Array.isArray(content.layers) || !content.layers.length) return false
+  return content.layers.some((l) => l && (l.type !== 'inkRaster' || l.src))
 }
 
 export function newId(prefix = 'l') {
@@ -499,6 +501,8 @@ export function paintLayers(
   {
     skipTextbox = false,
     skipStroke = false,
+    /** 仅橡皮时跳过：画笔模式仍把 inkRaster 烘进纸面，翻页无需重烘笔迹 */
+    skipInk = false,
     skipMedia = false,
     hideMediaId = null,
     pageSide: side = null,
@@ -516,7 +520,9 @@ export function paintLayers(
     if (!layer) continue
     const hideThis = isHiddenMediaLayer(layer, hideMediaId)
     if (layer.space === 'spread') {
-      if (side && layer.type === 'stroke' && !skipStroke) {
+      if (side && layer.type === 'inkRaster' && !skipInk) {
+        drawSpreadInkRasterOnPage(g, layer, W, H, side, onMediaReady)
+      } else if (side && layer.type === 'stroke' && !skipStroke) {
         drawSpreadStrokeOnPage(g, layer, W, H, side)
       } else if (side && layer.type === 'textbox' && !skipTextbox) {
         drawSpreadTextOnPage(g, layer, W, H, side)
@@ -528,7 +534,8 @@ export function paintLayers(
       } else if (side && layer.type === 'tape' && !skipMedia) {
         drawSpreadTapeOnPage(g, layer, W, H, side, onMediaReady)
       } else if (!side) {
-        if (layer.type === 'stroke' && !skipStroke) drawStroke(g, layer, W, H)
+        if (layer.type === 'inkRaster' && !skipInk) drawInkRasterOnCtx(g, layer, W, H, onMediaReady)
+        else if (layer.type === 'stroke' && !skipStroke) drawStroke(g, layer, W, H)
         else if (layer.type === 'textbox' && !skipTextbox) drawTextbox(g, layer, W, H)
         else if (layer.type === 'media' && !skipMedia && !hideThis) drawMedia(g, layer, W, H, onMediaReady)
         else if (layer.type === 'ticket' && !skipMedia && !hideThis) {
@@ -540,7 +547,8 @@ export function paintLayers(
       }
       continue
     }
-    if (layer.type === 'stroke' && !skipStroke) drawStroke(g, layer, W, H)
+    if (layer.type === 'inkRaster' && !skipInk) drawInkRasterOnCtx(g, layer, W, H, onMediaReady)
+    else if (layer.type === 'stroke' && !skipStroke) drawStroke(g, layer, W, H)
     else if (layer.type === 'textbox' && !skipTextbox) drawTextbox(g, layer, W, H)
     else if (layer.type === 'media' && !skipMedia && !hideThis) drawMedia(g, layer, W, H, onMediaReady)
     else if (layer.type === 'ticket' && !skipMedia && !hideThis) {
@@ -557,7 +565,9 @@ export function paintLayers(
       if (!layer) continue
       const hideThis = isHiddenMediaLayer(layer, hideMediaId)
       if (layer.space === 'spread') {
-        if (layer.type === 'stroke' && !skipStroke) drawSpreadStrokeOnPage(g, layer, W, H, 'right')
+        if (layer.type === 'inkRaster' && !skipInk) {
+          drawSpreadInkRasterOnPage(g, layer, W, H, 'right', onMediaReady)
+        } else if (layer.type === 'stroke' && !skipStroke) drawSpreadStrokeOnPage(g, layer, W, H, 'right')
         else if (layer.type === 'textbox' && !skipTextbox) drawSpreadTextOnPage(g, layer, W, H, 'right')
         else if (layer.type === 'media' && !skipMedia && !hideThis) {
           drawSpreadMediaOnPage(g, layer, W, H, 'right', onMediaReady)

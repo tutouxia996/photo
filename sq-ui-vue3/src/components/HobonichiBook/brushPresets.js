@@ -32,6 +32,11 @@ function pressureWidthScale(pressure) {
  *  blend: GlobalCompositeOperation
  *  widthMul: number
  *  flat: boolean
+ *  aspect: number
+ *  followDir: boolean
+ *  wetEdge: number
+ *  bristle: number
+ *  spacing: number
  * }} BrushPreset */
 
 /** @type {BrushPreset[]} */
@@ -50,8 +55,13 @@ export const BRUSH_PRESETS = [
     taper: 0.35,
     grain: 0,
     blend: 'source-over',
-    widthMul: 1,
-    flat: false
+    widthMul: 1.35,
+    flat: false,
+    aspect: 1,
+    followDir: false,
+    wetEdge: 0,
+    bristle: 0,
+    spacing: 1
   },
   {
     id: 'pencil',
@@ -67,8 +77,13 @@ export const BRUSH_PRESETS = [
     taper: 0.2,
     grain: 1,
     blend: 'source-over',
-    widthMul: 1.05,
-    flat: false
+    widthMul: 1.45,
+    flat: false,
+    aspect: 1,
+    followDir: false,
+    wetEdge: 0,
+    bristle: 0,
+    spacing: 0.85
   },
   {
     id: 'marker',
@@ -84,8 +99,13 @@ export const BRUSH_PRESETS = [
     taper: 0.08,
     grain: 0,
     blend: 'source-over',
-    widthMul: 1.6,
-    flat: false
+    widthMul: 2.0,
+    flat: false,
+    aspect: 0.55,
+    followDir: true,
+    wetEdge: 0,
+    bristle: 0,
+    spacing: 1.1
   },
   {
     id: 'soft',
@@ -101,8 +121,13 @@ export const BRUSH_PRESETS = [
     taper: 0.45,
     grain: 0,
     blend: 'source-over',
-    widthMul: 1.4,
-    flat: false
+    widthMul: 1.85,
+    flat: false,
+    aspect: 0.72,
+    followDir: true,
+    wetEdge: 0.15,
+    bristle: 0,
+    spacing: 0.9
   },
   {
     id: 'highlighter',
@@ -118,8 +143,79 @@ export const BRUSH_PRESETS = [
     taper: 0,
     grain: 0,
     blend: 'source-over',
-    widthMul: 3.4,
-    flat: true
+    widthMul: 3.8,
+    flat: true,
+    aspect: 0.35,
+    followDir: true,
+    wetEdge: 0,
+    bristle: 0,
+    spacing: 1.2
+  },
+  {
+    id: 'watercolor',
+    label: '水彩',
+    tip: '半透明叠染，边缘略湿晕，压感控水量',
+    opacity: 0.22,
+    pressureSize: 0.7,
+    pressureColor: 0.55,
+    enableJitter: true,
+    sizeJitter: 0.12,
+    positionJitter: 0.08,
+    soft: 0.92,
+    taper: 0.15,
+    grain: 0.35,
+    blend: 'source-over',
+    widthMul: 2.55,
+    flat: false,
+    aspect: 0.85,
+    followDir: true,
+    wetEdge: 0.65,
+    bristle: 0,
+    spacing: 0.7
+  },
+  {
+    id: 'charcoal',
+    label: '炭笔',
+    tip: '粗颗粒干擦，侧锋可显方向感',
+    opacity: 0.48,
+    pressureSize: 1.05,
+    pressureColor: 0.5,
+    enableJitter: true,
+    sizeJitter: 0.28,
+    positionJitter: 0.35,
+    soft: 0.35,
+    taper: 0.12,
+    grain: 1.4,
+    blend: 'source-over',
+    widthMul: 2.35,
+    flat: false,
+    aspect: 0.48,
+    followDir: true,
+    wetEdge: 0,
+    bristle: 0.15,
+    spacing: 0.75
+  },
+  {
+    id: 'oil',
+    label: '油画',
+    tip: '扁笔鬃毛跟方向走，厚涂叠笔',
+    opacity: 0.62,
+    pressureSize: 0.55,
+    pressureColor: 0.2,
+    enableJitter: true,
+    sizeJitter: 0.1,
+    positionJitter: 0.06,
+    soft: 0.28,
+    taper: 0.08,
+    grain: 0.55,
+    blend: 'source-over',
+    widthMul: 2.9,
+    flat: true,
+    aspect: 0.28,
+    followDir: true,
+    wetEdge: 0,
+    bristle: 0.85,
+    spacing: 0.95
   }
 ]
 
