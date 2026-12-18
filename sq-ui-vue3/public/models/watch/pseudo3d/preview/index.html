@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>蓝天使伪3D分层预览</title>
+<style>
+  html,body { margin:0; min-height:100%; background:#0b1018; color:#d7e4f2; font-family:Segoe UI,sans-serif; }
+  .wrap { display:flex; gap:20px; padding:20px; box-sizing:border-box; min-height:100vh; }
+  .stage {
+    flex:1; min-height:70vh; display:flex; align-items:center; justify-content:center;
+    perspective: 1000px; border-radius:16px;
+    background: radial-gradient(ellipse at 50% 40%, #1a2838, #070a10 70%);
+  }
+  .card {
+    width: min(78vh, 560px); height: min(78vh, 560px);
+    position:relative; transform-style: preserve-3d;
+    transition: transform .08s linear;
+  }
+  .card img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; pointer-events:none; }
+  .l-glass { mix-blend-mode: screen; opacity:.8; }
+  aside { width:340px; overflow:auto; flex-shrink:0; }
+  h1 { font-size:18px; color:#f2d35b; margin:0 0 8px; }
+  .note { font-size:12px; color:#8fa6be; line-height:1.55; margin:0 0 10px; }
+  .tabs { display:flex; gap:6px; margin-bottom:12px; flex-wrap:wrap; }
+  .tabs button {
+    border:1px solid rgba(180,200,220,.25); background:#182230; color:#d7e4f2;
+    border-radius:8px; padding:6px 10px; cursor:pointer; font-size:12px;
+  }
+  .tabs button.active { border-color:#f2d35b; color:#f2d35b; }
+  .thumbs { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .thumbs img { width:100%; background:#121820; border-radius:8px; }
+  .thumbs figcaption { font-size:11px; color:#7f94aa; margin-top:4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="stage" id="stage">
+    <div class="card" id="card">
+      <img id="base" src="../layers/02_dial_photo.png" alt="dial" style="transform:translateZ(6px)" />
+      <img id="hour" src="../layers/05_hand_hour.png" alt="hour" style="display:none" />
+      <img id="minute" src="../layers/06_hand_minute.png" alt="minute" style="display:none" />
+      <img id="second" src="../layers/07_hand_second.png" alt="second" style="display:none" />
+      <img id="glass" class="l-glass" src="../layers/08_glass_glare.png" alt="glass" style="transform:translateZ(40px)" />
+    </div>
+  </div>
+  <aside>
+    <h1>蓝天使伪3D 预览</h1>
+    <p class="note">官网实拍抠图 + 分层倾斜。默认显示「实拍表盘」（含原指针）。切换到「可走针」会叠自绘指针（盘上原针仍在，仅演示分层）。</p>
+    <div class="tabs">
+      <button class="active" data-mode="photo">实拍表盘</button>
+      <button data-mode="layer">可走针叠层</button>
+      <button data-mode="head">表头抠图</button>
+    </div>
+    <div class="thumbs">
+      <figure><img src="../layers/01_watch_full_cutout.png" /><figcaption>整表抠图</figcaption></figure>
+      <figure><img src="../layers/02_dial_photo.png" /><figcaption>表盘圆裁</figcaption></figure>
+      <figure><img src="../layers/03_bezel_ring.png" /><figcaption>表圈环</figcaption></figure>
+      <figure><img src="../layers/04_case_hollow.png" /><figcaption>中空表壳</figcaption></figure>
+      <figure><img src="preview_case_sandwich.png" /><figcaption>壳+盘合成</figcaption></figure>
+      <figure><img src="preview_watch_head.png" /><figcaption>表头裁切</figcaption></figure>
+    </div>
+    <p class="note" style="margin-top:12px">素材来自 Citizen 官网产品图，仅个人致敬预览，勿商用。</p>
+  </aside>
+</div>
+<script>
+const card = document.getElementById('card');
+const stage = document.getElementById('stage');
+const base = document.getElementById('base');
+const hour = document.getElementById('hour');
+const minute = document.getElementById('minute');
+const second = document.getElementById('second');
+let mode = 'photo';
+
+stage.addEventListener('mousemove', (e) => {
+  const r = stage.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width - 0.5;
+  const y = (e.clientY - r.top) / r.height - 0.5;
+  card.style.transform = `rotateY(${x*16}deg) rotateX(${-y*12}deg)`;
+});
+stage.addEventListener('mouseleave', () => { card.style.transform = 'rotateY(0) rotateX(0)'; });
+
+document.querySelectorAll('.tabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tabs button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    mode = btn.dataset.mode;
+    if (mode === 'photo') {
+      base.src = '../layers/02_dial_photo.png';
+      hour.style.display = minute.style.display = second.style.display = 'none';
+    } else if (mode === 'layer') {
+      base.src = '../layers/02b_dial_tight.png';
+      hour.style.display = minute.style.display = second.style.display = '';
+    } else {
+      base.src = '../layers/04b_watch_head.png';
+      hour.style.display = minute.style.display = second.style.display = 'none';
+    }
+  });
+});
+
+function tick() {
+  if (mode === 'layer') {
+    const n = new Date();
+    const h = (n.getHours()%12 + n.getMinutes()/60) * 30;
+    const m = (n.getMinutes() + n.getSeconds()/60) * 6;
+    const s = n.getSeconds() * 6 + n.getMilliseconds()*0.006;
+    hour.style.transform = `translateZ(18px) rotate(${h}deg)`;
+    minute.style.transform = `translateZ(24px) rotate(${m}deg)`;
+    second.style.transform = `translateZ(30px) rotate(${s}deg)`;
+  }
+  requestAnimationFrame(tick);
+}
+tick();
+</script>
+</body>
+</html>

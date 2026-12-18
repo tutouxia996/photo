@@ -66,3 +66,19 @@ yarn.lock
 **/osm/*.osm.pbf
 **/osm/*.bin.gz
 data/osm/
+
+# 本地调试残留（邮票检测样张 / 种子中间数据）
+/tmp_*
+/tmp_stamps/
+/tmp_stamps_clean/
+/tmp_mvimg_test/
+
+# 已废弃的 Wikimedia 邮票图鉴种子（勿再生成入库）
+**/resources/stamps/seed-catalog.json
+**/resources/stamps/countries.json
+
+# CLIP / 检测大模型权重（超 GitHub 100MB，勿提交；下载说明见 weights/clip/README.md）
+weights/clip/*.pt
+weights/**/*.pt
+*.pt
+!**/README.md

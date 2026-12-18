@@ -1,4 +1,12 @@
 # 项目相关配置
+# 邮票检测推理服务（stamp-detect FastAPI）
+stamp:
+  detect:
+    enabled: true
+    url: ${STAMP_DETECT_URL:http://127.0.0.1:8091/detect}
+    connectTimeoutMs: 3000
+    readTimeoutMs: 60000
+
 sq:
   # 名称
   name: SQ-Admin-Server

@@ -136,6 +136,19 @@ export const constantRoutes = [
         meta: { title: '日记本', icon: 'documentation' }
       }
     ]
+  },
+  {
+    path: '/stamps',
+    component: Layout,
+    redirect: '/stamps/index',
+    children: [
+      {
+        path: 'index',
+        component: () => import('@/views/stamps/index'),
+        name: 'MyStamps',
+        meta: { title: '我的邮票', icon: 'star' }
+      }
+    ]
   }
 ]
 

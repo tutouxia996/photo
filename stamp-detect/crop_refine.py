@@ -1,0 +1,847 @@
+"""OpenCV 票面精修：minAreaRect 透视拉正 + 贴齿孔裁切。"""
+from __future__ import annotations
+
+import base64
+from typing import Any
+
+import cv2
+import numpy as np
+
+
+def _encode_jpeg(rgb: np.ndarray, quality: int = 93) -> str:
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        raise RuntimeError("jpeg encode failed")
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def _encode_png_gray(mask: np.ndarray) -> str:
+    ok, buf = cv2.imencode(".png", mask)
+    if not ok:
+        raise RuntimeError("mask png encode failed")
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def _encode_png_rgba(rgb: np.ndarray, alpha: np.ndarray) -> str:
+    if alpha.ndim != 2:
+        raise ValueError("alpha must be HxW")
+    if rgb.shape[:2] != alpha.shape[:2]:
+        raise ValueError("rgb/alpha size mismatch")
+    rgba = np.dstack([rgb.astype(np.uint8), alpha.astype(np.uint8)])
+    bgra = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA)
+    ok, buf = cv2.imencode(".png", bgra)
+    if not ok:
+        raise RuntimeError("rgba png encode failed")
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def _fill_mask_holes(mask: np.ndarray, border_guard: int = 0) -> np.ndarray:
+    """
+    填充票面内部孔洞（深色图稿不能变透明）。
+    border_guard>0 时：靠近外轮廓的孔不填 —— 避免把齿孔谷当成内部孔洞封死。
+    """
+    bin_m = (mask > 0).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
+    if n <= 1:
+        return (mask > 0).astype(np.uint8) * 255
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    keep = (labels == largest).astype(np.uint8) * 255
+    h, w = keep.shape[:2]
+    flood = keep.copy()
+    ff = np.zeros((h + 2, w + 2), np.uint8)
+    seeded = False
+    for y, x in [(0, 0), (0, w - 1), (h - 1, 0), (h - 1, w - 1)]:
+        if flood[y, x] == 0:
+            cv2.floodFill(flood, ff, (x, y), 128)
+            seeded = True
+            break
+    if not seeded:
+        for y in range(h):
+            if flood[y, 0] == 0:
+                cv2.floodFill(flood, ff, (0, y), 128)
+                seeded = True
+                break
+            if flood[y, w - 1] == 0:
+                cv2.floodFill(flood, ff, (w - 1, y), 128)
+                seeded = True
+                break
+    if not seeded:
+        return keep
+
+    holes = (flood == 0).astype(np.uint8) * 255
+    if border_guard > 0 and np.any(holes):
+        # 距「外部背景」太近的孔 = 齿孔谷/外缘缺口，不填
+        exterior = (flood == 128).astype(np.uint8) * 255
+        dist_ext = cv2.distanceTransform(255 - exterior, cv2.DIST_L2, 3)
+        hn, hlabels, hstats, _ = cv2.connectedComponentsWithStats(holes, connectivity=8)
+        fillable = np.zeros_like(holes)
+        for i in range(1, hn):
+            ys, xs = np.where(hlabels == i)
+            if len(xs) == 0:
+                continue
+            # 孔整体深入票面内部才填
+            if float(np.min(dist_ext[ys, xs])) >= float(border_guard):
+                fillable[hlabels == i] = 255
+        keep[fillable > 0] = 255
+    else:
+        keep[holes > 0] = 255
+    return keep
+
+
+def _carve_convexity_valleys(mask: np.ndarray, min_depth: float | None = None) -> np.ndarray:
+    """
+    轻量挖齿孔谷：只在足够深的凸包缺陷谷底清一小圆。
+    禁止沿弦切线，避免把白边抠成图稿剪影。
+    """
+    bin_m = (mask > 0).astype(np.uint8) * 255
+    cnt = _largest_contour(bin_m)
+    if cnt is None or len(cnt) < 8:
+        return bin_m
+    peri = float(cv2.arcLength(cnt, True))
+    if min_depth is None:
+        min_depth = max(3.5, 0.006 * peri)
+    hull = cv2.convexHull(cnt, returnPoints=False)
+    if hull is None or len(hull) < 3:
+        return bin_m
+    try:
+        defects = cv2.convexityDefects(cnt, hull)
+    except cv2.error:
+        return bin_m
+    if defects is None:
+        return bin_m
+    out = bin_m.copy()
+    rows = defects.reshape(-1, 4)
+    max_rad = max(3, int(round(0.012 * peri)))
+    for item in rows:
+        f = int(item[2])
+        depth = float(item[3]) / 256.0
+        if depth < min_depth or f < 0 or f >= len(cnt):
+            continue
+        fx, fy = int(cnt[f][0][0]), int(cnt[f][0][1])
+        rad = int(np.clip(round(depth * 0.45), 2, max_rad))
+        cv2.circle(out, (fx, fy), rad, 0, -1)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((out > 0).astype(np.uint8), connectivity=8)
+    if n > 1:
+        largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        out = (labels == largest).astype(np.uint8) * 255
+    return out
+
+
+def _luma_chroma(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    r = rgb[:, :, 0].astype(np.float32)
+    g = rgb[:, :, 1].astype(np.float32)
+    b = rgb[:, :, 2].astype(np.float32)
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    skin = _is_skin_rgb(r, g, b)
+    return luma, chroma, skin
+
+
+def _is_dark_scene(mode: str, luma: np.ndarray) -> bool:
+    border_luma = float(
+        np.median(np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]]))
+    )
+    border_dark_frac = float(
+        np.mean(
+            np.concatenate(
+                [
+                    luma[0, :] < 55,
+                    luma[-1, :] < 55,
+                    luma[:, 0] < 55,
+                    luma[:, -1] < 55,
+                ]
+            )
+        )
+    )
+    return ("dark" in mode) or border_luma < 70 or border_dark_frac > 0.45
+
+
+def _build_edge_mask(rgb: np.ndarray, mode: str) -> np.ndarray:
+    """
+    真实边缘 Mask（含齿孔凹凸）。
+    严禁强闭运算：CLOSE 会把齿孔谷填平，导致凹陷处变成不透明白边。
+    """
+    luma, chroma, skin = _luma_chroma(rgb)
+    dark_scene = _is_dark_scene(mode, luma)
+
+    if dark_scene:
+        # 黑底：偏严阈值，灰边/齿间桥接像素不要连成封闭谷
+        raw = ((luma > 88) & (luma < 252) & (~skin)).astype(np.uint8) * 255
+        raw = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+        raw[luma < 65] = 0
+        tooth = max(4, int(round(0.028 * min(luma.shape))))
+        # 只填内部孔，齿孔谷靠后续 alpha 挖；此处不做凸包重切
+        return _fill_mask_holes(raw, border_guard=tooth)
+
+    # 浅底：用图稿+纸边种子，仍避免强 CLOSE
+    art = (chroma > 26) & (~skin)
+    paper = (luma > 155) & (chroma < 55) & (~skin)
+    grow = (art | paper).astype(np.uint8) * 255
+    grow = cv2.morphologyEx(grow, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+    tooth = max(3, int(round(0.022 * min(luma.shape))))
+    edge = _fill_mask_holes(grow, border_guard=tooth)
+    if float(np.mean(edge > 0)) < 0.08:
+        return np.full(luma.shape, 255, dtype=np.uint8)
+    return edge
+
+
+def _mask_to_alpha(rgb: np.ndarray, edge_mask: np.ndarray, mode: str) -> np.ndarray:
+    """
+    变换后：用矫正 RGB 重抠边缘，再在齿孔带挖凹陷。
+    齿孔谷必须透明，不能留白边。
+    """
+    luma, chroma, skin = _luma_chroma(rgb)
+    dark_scene = _is_dark_scene(mode, luma)
+    h, w = luma.shape[:2]
+    guide = cv2.dilate((edge_mask > 0).astype(np.uint8) * 255, np.ones((7, 7), np.uint8), iterations=1)
+    tooth = max(3, int(round(0.03 * min(h, w))))
+
+    if dark_scene:
+        # 矫正后按亮度重阈值（比单纯 warp mask 更贴齿孔）
+        paper = ((luma > 90) & (luma < 252) & (~skin)).astype(np.uint8) * 255
+        paper[luma < 68] = 0
+        paper = cv2.bitwise_and(paper, guide)
+        paper = cv2.morphologyEx(paper, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+        # 只填真正内部的图稿孔，齿孔带不填
+        edge = _fill_mask_holes(paper, border_guard=max(tooth, 6))
+
+        core_r = max(4, int(round(0.035 * min(h, w))))
+        k_core = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (core_r * 2 + 1, core_r * 2 + 1))
+        core = cv2.erode(edge, k_core, iterations=1)
+        if float(np.mean(core > 0)) < 0.02:
+            core = cv2.erode(edge, np.ones((5, 5), np.uint8), iterations=1)
+
+        paper_l = float(np.median(luma[core > 0])) if float(np.mean(core > 0)) > 0 else 180.0
+        border = np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])
+        bg_l = float(np.median(border))
+        valley_thr = max(bg_l + 20.0, paper_l - 48.0)
+        valley_thr = min(valley_thr, paper_l - 25.0)
+
+        k_tooth = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tooth * 2 + 1, tooth * 2 + 1))
+        core2 = cv2.erode(edge, k_tooth, iterations=1)
+        band = (edge > 0) & (core2 == 0)
+
+        alpha = edge.copy()
+        alpha[band & (luma < valley_thr)] = 0
+        alpha[luma < 55] = 0
+        tip = max(2, tooth // 2)
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tip * 2 + 1, tip * 2 + 1))
+        opened = cv2.morphologyEx(alpha, cv2.MORPH_OPEN, k_open, iterations=1)
+        alpha[band] = opened[band]
+        alpha[core2 > 0] = 255
+        # 轻量凸包谷底点挖空；禁止再无 guard 的全量 fill 把谷封回
+        alpha = _carve_convexity_valleys(alpha, min_depth=max(3.5, tooth * 0.7))
+        alpha = _fill_mask_holes(alpha, border_guard=max(tooth + 2, 8))
+        core3 = cv2.erode(alpha, k_tooth, iterations=1)
+        band3 = (alpha > 0) & (core3 == 0)
+        alpha[band3 & (luma < valley_thr)] = 0
+        alpha[luma < 50] = 0
+        alpha[core3 > 0] = 255
+    else:
+        edge = _fill_mask_holes((edge_mask > 0).astype(np.uint8) * 255, border_guard=max(tooth, 5))
+        band_px = max(2, int(round(0.02 * min(h, w))))
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_px * 2 + 1, band_px * 2 + 1))
+        core = cv2.erode(edge, k, iterations=1)
+        band = (edge > 0) & (core == 0)
+        outside = edge == 0
+        if float(np.mean(outside)) > 0.01:
+            bg = float(np.median(luma[outside]))
+        else:
+            bg = float(np.median(np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])))
+        alpha = edge.copy()
+        near_bg = (np.abs(luma - bg) < 16.0) & (chroma < 30)
+        alpha[band & near_bg] = 0
+        alpha[outside & near_bg] = 0
+        alpha[core > 0] = 255
+        alpha = _carve_convexity_valleys(alpha, min_depth=max(3.0, tooth * 0.65))
+        alpha[core > 0] = 255
+
+    binary = (alpha > 0).astype(np.uint8) * 255
+    dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
+    soft = (alpha > 0) & (dist_in < 1.25) & (cv2.erode(binary, np.ones((3, 3), np.uint8)) == 0)
+    alpha[soft] = np.clip(dist_in[soft] * 170.0, 35, 255).astype(np.uint8)
+    return alpha
+
+
+def _trim_by_alpha(rgb: np.ndarray, alpha: np.ndarray, pad_ratio: float = 0.012) -> tuple[np.ndarray, np.ndarray]:
+    ys, xs = np.where(alpha > 0)
+    if len(xs) < 20:
+        return rgb, alpha
+    h, w = alpha.shape[:2]
+    pad = max(2, int(round(pad_ratio * max(h, w))))
+    x0 = max(0, int(xs.min()) - pad)
+    y0 = max(0, int(ys.min()) - pad)
+    x1 = min(w, int(xs.max()) + 1 + pad)
+    y1 = min(h, int(ys.max()) + 1 + pad)
+    return rgb[y0:y1, x0:x1], alpha[y0:y1, x0:x1]
+
+
+def _contour_points(alpha: np.ndarray, max_points: int = 180) -> list[list[int]]:
+    cnt = _largest_contour((alpha > 0).astype(np.uint8) * 255)
+    if cnt is None:
+        return []
+    peri = cv2.arcLength(cnt, True)
+    approx = cv2.approxPolyDP(cnt, max(1.0, 0.0025 * peri), True)
+    pts = approx.reshape(-1, 2)
+    if len(pts) > max_points:
+        idx = np.linspace(0, len(pts) - 1, max_points).astype(int)
+        pts = pts[idx]
+    return [[int(x), int(y)] for x, y in pts]
+
+
+def _quality_for_crop(rgb: np.ndarray, alpha: np.ndarray, mode: str) -> dict[str, Any]:
+    cover = float(np.mean(alpha > 0))
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    lap = cv2.Laplacian(gray, cv2.CV_64F).var()
+    blur_score = float(np.clip(lap / 400.0, 0.0, 1.0))
+    edge_score = float(np.clip(1.0 - abs(cover - 0.82) * 2.5, 0.0, 1.0))
+    # 紧贴裁切后 cover 接近 1.0 是正常的，不因此强制复核
+    need_review = (
+        cover < 0.50
+        or blur_score < 0.18
+        or mode.endswith("-aabb")
+        or mode == "fallback-box"
+    )
+    return {
+        "edge_score": round(edge_score, 3),
+        "blur_score": round(blur_score, 3),
+        "cover": round(cover, 3),
+        "need_review": need_review,
+    }
+
+
+def _is_skin_rgb(r: np.ndarray, g: np.ndarray, b: np.ndarray) -> np.ndarray:
+    maxc = np.maximum(np.maximum(r, g), b)
+    minc = np.minimum(np.minimum(r, g), b)
+    chroma = maxc - minc
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    return (
+        (r > 95)
+        & (g > 40)
+        & (b > 20)
+        & (r > g)
+        & (r > b)
+        & (chroma > 38)
+        & (np.abs(r - g) > 15)
+        & (y < 195)
+    )
+
+
+def _mask_dark_island(
+    luma: np.ndarray, skin: np.ndarray, chroma: np.ndarray | None = None, thr: float = 55
+) -> np.ndarray:
+    """黑底/黑卡：亮色票面岛（含白边）。thr 越高越不含灰/红底。"""
+    mask = ((luma > thr) & (luma < 252) & (~skin)).astype(np.uint8) * 255
+    # 黑卡外红棕底：中等亮度偏红，排除
+    if chroma is not None:
+        warm_bg = (luma >= thr) & (luma < 170) & (chroma > 18) & (chroma < 70)
+        # 仅当红色通道主导时剔除（相册红框/皮底）
+        # 这里没有 r 通道，交给调用方；先按低饱和中灰保留
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8), iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return mask
+
+
+def _mask_art_paper(luma: np.ndarray, chroma: np.ndarray, skin: np.ndarray) -> np.ndarray:
+    """灰底护邮袋：彩色图稿扩进白边。"""
+    art = (chroma > 26) & (~skin)
+    paper = (luma > 155) & (chroma < 55) & (~skin)
+    cardboard = (luma >= 100) & (luma <= 155) & (chroma < 28) & (~skin)
+    grow = art.astype(np.uint8) * 255
+    grow = cv2.morphologyEx(grow, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    k = np.ones((3, 3), np.uint8)
+    paper_u8 = paper.astype(np.uint8) * 255
+    card_u8 = cardboard.astype(np.uint8) * 255
+    for _ in range(6):
+        dil = cv2.dilate(grow, k)
+        grow = np.where(
+            (dil > 0) & (card_u8 == 0) & ((grow > 0) | (paper_u8 > 0)),
+            255,
+            0,
+        ).astype(np.uint8)
+    grow = cv2.morphologyEx(grow, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    if float(np.mean(grow > 0)) < 0.06:
+        grow = np.where((art | paper) & (~skin), 255, 0).astype(np.uint8)
+        grow = cv2.morphologyEx(grow, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    return grow
+
+
+def _mask_score(mask: np.ndarray) -> tuple[float, np.ndarray | None]:
+    """票面矩形度打分：越大越好。"""
+    cnt = _largest_contour(mask)
+    if cnt is None:
+        return -1.0, None
+    area = float(cv2.contourArea(cnt))
+    if area < 80:
+        return -1.0, None
+    rect = cv2.minAreaRect(cnt)
+    bw, bh = rect[1]
+    if min(bw, bh) < 8:
+        return -1.0, None
+    sol = area / max(1.0, float(bw * bh))
+    aspect = max(bw, bh) / max(1e-6, min(bw, bh))
+    if aspect > 3.8 or aspect < 0.45:
+        return -1.0, None
+    # 过碎的不规则斑块（如只扣出猫身）solidity 低
+    if sol < 0.55:
+        return -1.0, None
+    h, w = mask.shape[:2]
+    cover = area / max(1.0, float(h * w))
+    score = sol * sol * np.sqrt(area) * (1.0 if 0.55 <= aspect <= 3.2 else 0.75)
+    # 太小的碎斑 / 几乎铺满整幅（吃进外框）都扣分
+    if cover < 0.12:
+        score *= 0.4
+    if cover > 0.88:
+        score *= 0.15
+    return float(score), cnt
+
+
+def _heuristic_stamp_mask(rgb: np.ndarray) -> tuple[np.ndarray, str]:
+    r = rgb[:, :, 0].astype(np.float32)
+    g = rgb[:, :, 1].astype(np.float32)
+    b = rgb[:, :, 2].astype(np.float32)
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    skin = _is_skin_rgb(r, g, b)
+    dark_frac = float(np.mean(luma < 55))
+    row_dark = np.mean(luma < 48, axis=1)
+    has_black_mount = float(np.mean(row_dark > 0.5)) > 0.06
+
+    if has_black_mount and dark_frac < 0.45:
+        stampish = ((luma > 100) & (~skin)).astype(np.uint8) * 255
+        stampish = cv2.morphologyEx(stampish, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
+        ff = stampish.copy()
+        ah, aw = ff.shape[:2]
+        flood = np.zeros((ah + 2, aw + 2), np.uint8)
+        for x in range(aw):
+            if ff[0, x]:
+                cv2.floodFill(ff, flood, (x, 0), 0)
+            if ff[ah - 1, x]:
+                cv2.floodFill(ff, flood, (x, ah - 1), 0)
+        for y in range(ah):
+            if ff[y, 0]:
+                cv2.floodFill(ff, flood, (0, y), 0)
+            if ff[y, aw - 1]:
+                cv2.floodFill(ff, flood, (aw - 1, y), 0)
+        dark = cv2.morphologyEx(ff, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        if float(np.mean(dark > 0)) < 0.08:
+            dark = _mask_dark_island(luma, skin, chroma, thr=100)
+    else:
+        dark = _mask_dark_island(luma, skin, chroma, thr=50 if dark_frac > 0.2 else 70)
+    light = _mask_art_paper(luma, chroma, skin)
+    s_dark, _ = _mask_score(dark)
+    s_light, _ = _mask_score(light)
+
+    if dark_frac > 0.18 or has_black_mount:
+        if s_dark >= 0 and s_dark >= s_light * 0.75:
+            return dark, "dark"
+        if s_light >= 0:
+            return light, "light"
+        return dark, "dark"
+
+    if s_light >= 0 and s_light >= s_dark:
+        return light, "light"
+    if s_dark >= 0:
+        return dark, "dark"
+    return light if float(np.mean(light > 0)) >= float(np.mean(dark > 0)) else dark, "light"
+
+
+def _grabcut_mask(rgb: np.ndarray, seed: np.ndarray | None = None) -> np.ndarray | None:
+    """GrabCut 像素级抠图（本机替代 SAM）。"""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 40:
+        return None
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    gc = np.full((h, w), cv2.GC_PR_BGD, dtype=np.uint8)
+    border = max(2, int(0.02 * min(h, w)))
+    gc[:border, :] = cv2.GC_BGD
+    gc[-border:, :] = cv2.GC_BGD
+    gc[:, :border] = cv2.GC_BGD
+    gc[:, -border:] = cv2.GC_BGD
+
+    if seed is not None and float(np.mean(seed > 0)) > 0.05:
+        # 启发式种子：前景/背景
+        gc[seed > 0] = cv2.GC_PR_FGD
+        # 种子核心更确信
+        core = cv2.erode(seed, np.ones((5, 5), np.uint8), iterations=1)
+        gc[core > 0] = cv2.GC_FGD
+        mode = cv2.GC_INIT_WITH_MASK
+        rect = None
+    else:
+        # 无种子：用内缩矩形
+        m = max(4, int(0.06 * min(h, w)))
+        rect = (m, m, max(1, w - 2 * m), max(1, h - 2 * m))
+        mode = cv2.GC_INIT_WITH_RECT
+
+    bgd = np.zeros((1, 65), np.float64)
+    fgd = np.zeros((1, 65), np.float64)
+    try:
+        cv2.grabCut(bgr, gc, rect, bgd, fgd, 4, mode)
+    except Exception:
+        return None
+    mask = np.where((gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    if float(np.mean(mask > 0)) < 0.05:
+        return None
+    return mask
+
+
+def _stamp_mask(rgb: np.ndarray) -> tuple[np.ndarray, str]:
+    """启发式 + GrabCut 竞选，优先更像矩形票面的掩膜。"""
+    heur, mode = _heuristic_stamp_mask(rgb)
+    s_h, _ = _mask_score(heur)
+    gc = _grabcut_mask(rgb, seed=heur)
+    if gc is not None:
+        s_g, _ = _mask_score(gc)
+        a_h = float(np.mean(heur > 0))
+        a_g = float(np.mean(gc > 0))
+        # GrabCut 面积明显偏小 → 图稿剪影，拒绝（瓷器/猫身常见）
+        if a_h > 0.05 and a_g < a_h * 0.82:
+            return heur, mode
+        # 矩形度不够也不采用
+        cnt_g = _largest_contour(gc)
+        if cnt_g is not None:
+            area = float(cv2.contourArea(cnt_g))
+            bw, bh = cv2.minAreaRect(cnt_g)[1]
+            sol = area / max(1.0, float(bw * bh))
+            if sol < 0.70:
+                return heur, mode
+        if s_g >= 0 and s_g * 1.05 >= s_h:
+            return gc, mode + "+grab"
+    return heur, mode
+
+
+def _largest_contour(mask: np.ndarray) -> np.ndarray | None:
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    h, w = mask.shape[:2]
+    area_img = float(h * w)
+    best = None
+    best_score = -1.0
+    cx0, cy0 = w * 0.5, h * 0.5
+    for c in cnts:
+        area = float(cv2.contourArea(c))
+        cover = area / max(1.0, area_img)
+        if cover < 0.05 or cover > 0.97:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        aspect = max(bw, bh) / max(1, min(bw, bh))
+        if aspect > 3.8:
+            continue
+        m = cv2.moments(c)
+        if m["m00"] < 1:
+            continue
+        mx, my = m["m10"] / m["m00"], m["m01"] / m["m00"]
+        dist = float(np.hypot(mx - cx0, my - cy0) / max(1.0, np.hypot(w, h)))
+        score = area * (1.25 - dist)
+        if score > best_score:
+            best_score = score
+            best = c
+    return best if best is not None else max(cnts, key=cv2.contourArea)
+
+
+def _order_box_points(pts: np.ndarray) -> np.ndarray:
+    """四点排序为 TL, TR, BR, BL。"""
+    pts = pts.astype(np.float32)
+    s = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).reshape(-1)
+    tl = pts[np.argmin(s)]
+    br = pts[np.argmax(s)]
+    tr = pts[np.argmin(diff)]
+    bl = pts[np.argmax(diff)]
+    return np.array([tl, tr, br, bl], dtype=np.float32)
+
+
+def _top_edge_angle(ordered: np.ndarray) -> float:
+    tl, tr = ordered[0], ordered[1]
+    return float(np.rad2deg(np.arctan2(tr[1] - tl[1], tr[0] - tl[0])))
+
+
+def _expand_ordered_box(ordered: np.ndarray, ratio: float = 0.02) -> np.ndarray:
+    cx = float(np.mean(ordered[:, 0]))
+    cy = float(np.mean(ordered[:, 1]))
+    out = []
+    for p in ordered:
+        out.append([cx + (p[0] - cx) * (1.0 + ratio), cy + (p[1] - cy) * (1.0 + ratio)])
+    return np.array(out, dtype=np.float32)
+
+
+def _perspective_size(ordered: np.ndarray) -> tuple[int, int]:
+    w = int(round(max(np.linalg.norm(ordered[1] - ordered[0]), np.linalg.norm(ordered[2] - ordered[3]))))
+    h = int(round(max(np.linalg.norm(ordered[3] - ordered[0]), np.linalg.norm(ordered[2] - ordered[1]))))
+    return max(32, w), max(32, h)
+
+
+def _warp_by_box(
+    rgb: np.ndarray, ordered: np.ndarray, expand: float = 0.02, fill=(236, 232, 224)
+) -> tuple[np.ndarray, float]:
+    ordered = _expand_ordered_box(ordered, expand)
+    w, h = _perspective_size(ordered)
+    dst = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+    M = cv2.getPerspectiveTransform(ordered, dst)
+    warped = cv2.warpPerspective(
+        rgb,
+        M,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=fill,
+    )
+    return warped, _top_edge_angle(ordered)
+
+
+def _warp_rgb_and_mask(
+    rgb: np.ndarray,
+    edge_mask: np.ndarray,
+    ordered: np.ndarray,
+    expand: float = 0.035,
+    fill=(0, 0, 0),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[list[float]]]:
+    """同一透视矩阵同时变换 RGB 与真实边缘 Mask。默认黑边，避免奶油色填充冒充票纸。"""
+    src = _expand_ordered_box(ordered, expand)
+    w, h = _perspective_size(src)
+    dst = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+    M = cv2.getPerspectiveTransform(src, dst)
+    warped = cv2.warpPerspective(
+        rgb, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=fill
+    )
+    warped_mask = cv2.warpPerspective(
+        edge_mask, M, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+    )
+    corners = [[float(p[0]), float(p[1])] for p in src]
+    return warped, warped_mask, M, corners
+
+
+def _hough_fine_angle(rgb: np.ndarray) -> float:
+    """用接近水平的长边精修倾角（度）。"""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    edges = cv2.Canny(blur, 40, 120)
+    h, w = gray.shape[:2]
+    min_len = max(20, int(0.4 * min(w, h)))
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, 35, minLineLength=min_len, maxLineGap=6)
+    if lines is None:
+        return 0.0
+    votes: list[tuple[float, float]] = []
+    for x1, y1, x2, y2 in lines.reshape(-1, 4):
+        ang = float(np.rad2deg(np.arctan2(y2 - y1, x2 - x1)))
+        while ang > 45:
+            ang -= 90
+        while ang < -45:
+            ang += 90
+        if abs(ang) > 12:
+            continue
+        length = float(np.hypot(x2 - x1, y2 - y1))
+        votes.append((ang, length))
+    if not votes:
+        return 0.0
+    votes.sort(key=lambda t: t[0])
+    total = sum(v[1] for v in votes)
+    acc = 0.0
+    for ang, length in votes:
+        acc += length
+        if acc >= total * 0.5:
+            return float(ang)
+    return float(votes[len(votes) // 2][0])
+
+
+def _rotate_small(rgb: np.ndarray, angle_deg: float, fill=(236, 232, 224)) -> np.ndarray:
+    if abs(angle_deg) < 0.25:
+        return rgb
+    h, w = rgb.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -angle_deg, 1.0)
+    cos, sin = abs(M[0, 0]), abs(M[0, 1])
+    nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
+    M[0, 2] += nw / 2.0 - w / 2.0
+    M[1, 2] += nh / 2.0 - h / 2.0
+    return cv2.warpAffine(
+        rgb, M, (nw, nh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=fill
+    )
+
+
+def _rotate_small_mask(mask: np.ndarray, angle_deg: float) -> np.ndarray:
+    if abs(angle_deg) < 0.25:
+        return mask
+    h, w = mask.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -angle_deg, 1.0)
+    cos, sin = abs(M[0, 0]), abs(M[0, 1])
+    nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
+    M[0, 2] += nw / 2.0 - w / 2.0
+    M[1, 2] += nh / 2.0 - h / 2.0
+    out = cv2.warpAffine(
+        mask, M, (nw, nh), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+    )
+    return (out > 127).astype(np.uint8) * 255
+
+
+def refine_crop_rgb(rgb: np.ndarray, angle_hint: float = 0.0) -> tuple[np.ndarray, float, str]:
+    """兼容旧调用：仅返回矫正 RGB。"""
+    crop, _alpha, ang, mode, _corners = refine_stamp_pair(rgb, angle_hint=angle_hint)
+    return crop, ang, mode
+
+
+def refine_stamp_pair(
+    rgb: np.ndarray, angle_hint: float = 0.0
+) -> tuple[np.ndarray, np.ndarray, float, str, list[list[float]]]:
+    """
+    1) 主体 Mask 估四角
+    2) 真实边缘 Mask（保留齿孔，无强闭运算）
+    3) RGB + Mask 同一透视矩阵变换
+    4) 变换后轻微细化 -> Alpha（齿孔凹陷透明）
+    """
+    if rgb is None or rgb.size < 100:
+        raise ValueError("empty roi")
+    h0, w0 = rgb.shape[:2]
+    inset = int(round(0.008 * min(w0, h0)))
+    work = rgb[inset : h0 - inset, inset : w0 - inset].copy() if inset > 0 and min(w0, h0) > 48 else rgb.copy()
+
+    body, mode = _stamp_mask(work)
+    cnt = _largest_contour(body)
+    if cnt is None:
+        edge = _build_edge_mask(work, mode)
+        alpha = _mask_to_alpha(work, edge, mode)
+        crop, alpha = _trim_by_alpha(work, alpha)
+        return crop, alpha, float(angle_hint or 0.0), mode, []
+
+    rect = cv2.minAreaRect(cnt)
+    (bw, bh) = rect[1]
+    if min(bw, bh) < 12:
+        edge = _build_edge_mask(work, mode)
+        alpha = _mask_to_alpha(work, edge, mode)
+        crop, alpha = _trim_by_alpha(work, alpha)
+        return crop, alpha, float(angle_hint or 0.0), mode, []
+
+    ordered = _order_box_points(cv2.boxPoints(rect))
+    ang = _top_edge_angle(ordered)
+    if abs(ang) < 0.6:
+        hough = _hough_fine_angle(work)
+        if 0.4 <= abs(hough) <= 4.0:
+            ang = hough
+
+    if abs(ang) > 15:
+        x, y, rw, rh = cv2.boundingRect(cnt)
+        pad = max(3, int(0.02 * max(rw, rh)))
+        h, w = work.shape[:2]
+        xa, ya = max(0, x - pad), max(0, y - pad)
+        xb, yb = min(w, x + rw + pad), min(h, y + rh + pad)
+        crop = work[ya:yb, xa:xb]
+        edge = _build_edge_mask(crop, mode)
+        alpha = _mask_to_alpha(crop, edge, mode)
+        crop, alpha = _trim_by_alpha(crop, alpha)
+        return crop, alpha, 0.0, mode + "-aabb", []
+
+    edge = _build_edge_mask(work, mode)
+    expand = 0.04 if "light" in mode else 0.032
+
+    if abs(ang) < 0.35:
+        hough = _hough_fine_angle(work)
+        if abs(hough) >= 0.35:
+            work = _rotate_small(work, hough)
+            edge = _rotate_small_mask(edge, hough)
+            ang = float(hough)
+            body, mode = _stamp_mask(work)
+            cnt2 = _largest_contour(body)
+            if cnt2 is not None:
+                ordered = _order_box_points(cv2.boxPoints(cv2.minAreaRect(cnt2)))
+
+    fill = (0, 0, 0) if "dark" in mode else (236, 232, 224)
+    crop, edge_w, _M, corners = _warp_rgb_and_mask(work, edge, ordered, expand=expand, fill=fill)
+
+    fine = _hough_fine_angle(crop)
+    if 0.35 <= abs(fine) <= 3.0:
+        crop = _rotate_small(crop, fine)
+        edge_w = _rotate_small_mask(edge_w, fine)
+        ang = float(ang) + float(fine)
+
+    alpha = _mask_to_alpha(crop, edge_w, mode)
+    crop, alpha = _trim_by_alpha(crop, alpha)
+    return crop, alpha, float(ang), mode, corners
+
+
+def crop_region(
+    rgb: np.ndarray, x1: float, y1: float, x2: float, y2: float, angle_hint: float = 0.0
+) -> dict[str, Any]:
+    h, w = rgb.shape[:2]
+    bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+    pad = 0.05 * max(bw, bh)
+    xa = max(0, int(np.floor(x1 - pad)))
+    ya = max(0, int(np.floor(y1 - pad)))
+    xb = min(w, int(np.ceil(x2 + pad)))
+    yb = min(h, int(np.ceil(y2 + pad)))
+    roi = rgb[ya:yb, xa:xb]
+    crop, alpha, ang, mode, corners = refine_stamp_pair(roi, angle_hint=angle_hint)
+
+    roi_area = max(1, (xb - xa) * (yb - ya))
+    crop_area = int(crop.shape[0] * crop.shape[1])
+    if crop_area > roi_area * 1.25 or crop_area < roi_area * 0.18:
+        px = max(2, int(0.012 * max(bw, bh)))
+        xa2 = max(0, int(x1) - px)
+        ya2 = max(0, int(y1) - px)
+        xb2 = min(w, int(x2) + px)
+        yb2 = min(h, int(y2) + px)
+        crop = rgb[ya2:yb2, xa2:xb2]
+        ang = float(angle_hint or 0.0)
+        mode = "fallback-box"
+        edge = _build_edge_mask(crop, mode)
+        alpha = _mask_to_alpha(crop, edge, mode)
+        crop, alpha = _trim_by_alpha(crop, alpha)
+        corners = []
+
+    corners_global = [[float(cx + xa), float(cy + ya)] for cx, cy in corners]
+    binary = (alpha > 0).astype(np.uint8) * 255
+    contour = _contour_points(alpha)
+    quality = _quality_for_crop(crop, alpha, mode)
+    conf = float(
+        np.clip(
+            0.55 * quality["edge_score"]
+            + 0.35 * quality["blur_score"]
+            + 0.10 * (1.0 if not quality["need_review"] else 0.4),
+            0.05,
+            0.99,
+        )
+    )
+
+    return {
+        "width": int(crop.shape[1]),
+        "height": int(crop.shape[0]),
+        "angleDeg": float(ang),
+        "mode": mode,
+        "bbox": [int(xa), int(ya), int(xb), int(yb)],
+        "corners": corners_global,
+        "contour": contour,
+        "confidence": round(conf, 3),
+        "needReview": bool(quality["need_review"]),
+        "quality": {
+            "edge_score": quality["edge_score"],
+            "blur_score": quality["blur_score"],
+            "cover": quality["cover"],
+        },
+        "mime": "image/jpeg",
+        "data": _encode_jpeg(crop),
+        "transparentMime": "image/png",
+        "transparentData": _encode_png_rgba(crop, alpha),
+        "maskMime": "image/png",
+        "maskData": _encode_png_gray(binary),
+    }
+
+
+def crop_all_regions(rgb: np.ndarray, regions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for r in regions:
+        try:
+            out.append(
+                crop_region(
+                    rgb,
+                    float(r["x1"]),
+                    float(r["y1"]),
+                    float(r["x2"]),
+                    float(r["y2"]),
+                    float(r.get("angleDeg") or 0.0),
+                )
+            )
+        except Exception:
+            continue
+    return out

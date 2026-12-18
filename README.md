@@ -151,3 +151,4 @@ RuntimeException
 2. **Maven 版本**：`flatten-maven-plugin` 要求 Maven >= 3.5.4，建议使用 Maven 3.6+。
 3. **JWT 密钥**：生产环境必须通过环境变量 `SQ_JWT_SECRET` 注入，不要使用默认值。
 4. **数据库初始化**：初始化脚本包含基础数据（菜单、角色、配置参数），首次运行必须执行。
+5. **大模型权重未入库**：`weights/clip/ViT-B-32.pt`（约 338MB）超过 GitHub 100MB 限制，需自行下载，说明与直链见 [weights/clip/README.md](weights/clip/README.md)。
