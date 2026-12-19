@@ -1,0 +1,1 @@
+tools/3dgs-packages/*.zip filter=lfs diff=lfs merge=lfs -text

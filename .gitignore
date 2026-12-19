@@ -86,3 +86,6 @@ weights/**/*.pt
 # 3D 高斯本机 Worker（本地路径与任务产物勿提交）
 splat-worker/config.local.bat
 splat-worker/jobs/
+
+# 3D 工具解压目录勿提交（安装包在 tools/3dgs-packages/*.zip，走 LFS）
+# 本机解压到 D:/tools/COLMAP、D:/tools/brush、D:/ffmpeg 即可
