@@ -101,6 +101,9 @@ public class BizPhotoController extends BaseController {
     private com.sq.bus.service.IVideoProxyService videoProxyService;
 
     @Autowired
+    private com.sq.bus.service.ISplatJobService splatJobService;
+
+    @Autowired
     private com.sq.bus.service.IBizScanPathService scanPathService;
 
     @Autowired
@@ -318,6 +321,92 @@ public class BizPhotoController extends BaseController {
     @GetMapping("/videoProxy/progress")
     public AjaxResult videoProxyProgress() {
         return success(videoProxyService.getProgress());
+    }
+
+    /** 本机 3D 高斯重建状态 */
+    @PreAuthorize("@ss.hasAnyPermi('album:photo:list,album:photo:query,album:album:list,album:album:query')")
+    @GetMapping("/splat/{photoId}/status")
+    public AjaxResult splatStatus(@PathVariable Long photoId) {
+        BizPhoto photo = photoService.getById(photoId);
+        if (photo == null) {
+            return error("媒体不存在");
+        }
+        AjaxResult deny = requireAlbumViewable(photo.getAlbumId());
+        if (deny != null) {
+            return deny;
+        }
+        return success(splatJobService.status(photoId));
+    }
+
+    /** 对已入库视频启动本机 3D 重建（1050 Ti 可慢） */
+    @PreAuthorize("@ss.hasAnyPermi('album:photo:edit,album:album:edit')")
+    @Log(title = "本地3D重建", businessType = BusinessType.UPDATE)
+    @PostMapping("/splat/{photoId}/start")
+    public AjaxResult splatStart(@PathVariable Long photoId) {
+        BizPhoto photo = photoService.getById(photoId);
+        if (photo == null) {
+            return error("媒体不存在");
+        }
+        AjaxResult deny = requireAlbumEditable(photo.getAlbumId());
+        if (deny != null) {
+            return deny;
+        }
+        return success(splatJobService.start(photoId, getUsername()));
+    }
+
+    /** 取消进行中的重建（尽力结束本机进程） */
+    @PreAuthorize("@ss.hasAnyPermi('album:photo:edit,album:album:edit')")
+    @PostMapping("/splat/{photoId}/cancel")
+    public AjaxResult splatCancel(@PathVariable Long photoId) {
+        BizPhoto photo = photoService.getById(photoId);
+        if (photo == null) {
+            return error("媒体不存在");
+        }
+        AjaxResult deny = requireAlbumEditable(photo.getAlbumId());
+        if (deny != null) {
+            return deny;
+        }
+        return success(splatJobService.cancel(photoId));
+    }
+
+    /** 删除本机 3D 产物与任务记录 */
+    @PreAuthorize("@ss.hasAnyPermi('album:photo:edit,album:album:edit')")
+    @DeleteMapping("/splat/{photoId}")
+    public AjaxResult splatDelete(@PathVariable Long photoId) {
+        BizPhoto photo = photoService.getById(photoId);
+        if (photo == null) {
+            return error("媒体不存在");
+        }
+        AjaxResult deny = requireAlbumEditable(photo.getAlbumId());
+        if (deny != null) {
+            return deny;
+        }
+        return toAjax(splatJobService.deleteResult(photoId) ? 1 : 0);
+    }
+
+    /** 下载/加载重建 PLY（需登录；前端用 blob） */
+    @PreAuthorize("@ss.hasAnyPermi('album:photo:list,album:photo:query,album:album:list,album:album:query')")
+    @GetMapping("/splat/{photoId}/ply")
+    public void splatPly(@PathVariable Long photoId, HttpServletResponse response) throws IOException {
+        BizPhoto photo = photoService.getById(photoId);
+        if (photo == null) {
+            response.sendError(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        AjaxResult deny = requireAlbumViewable(photo.getAlbumId());
+        if (deny != null) {
+            response.sendError(HttpServletResponse.SC_FORBIDDEN);
+            return;
+        }
+        File ply = splatJobService.resolvePlyFile(photoId);
+        if (ply == null || !ply.isFile()) {
+            response.sendError(HttpServletResponse.SC_NOT_FOUND, "PLY 不存在");
+            return;
+        }
+        response.setContentType("application/octet-stream");
+        response.setHeader("Content-Disposition", "inline; filename=\"point_cloud.ply\"");
+        response.setHeader("Cache-Control", "private, max-age=3600");
+        Files.copy(ply.toPath(), response.getOutputStream());
     }
 
     @PreAuthorize("@ss.hasAnyPermi('album:photo:list,album:photo:query,album:album:list,album:album:query')")

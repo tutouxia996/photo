@@ -12,7 +12,19 @@ album:
   uploadPath: D:/uploadPath/album/upload
   thumbPath: D:/uploadPath/album/cache/thumb
   proxyPath: D:/uploadPath/album/cache/proxy
+  splatPath: D:/uploadPath/album/cache/splat
   localRoot: D:/uploadPath/album
+  # 本机 3D 高斯（选相册视频重建）。路径按本机修改；详见 doc/3D高斯重建-1050Ti.md
+  splat:
+    enabled: true
+    pipelineScript: D:/work/学习/相册网站/splat-worker/run_pipeline.ps1
+    colmapPath: D:/tools/COLMAP/bin/colmap.exe
+    brushPath: D:/tools/brush/brush.exe
+    targetFrames: 60
+    frameMaxSide: 720
+    maxSplats: 300000
+    totalSteps: 7000
+    maxResolution: 720
   map:
     type: amap
     # Web 服务 Key：地点搜索、逆地理等后端调用

@@ -1,0 +1,46 @@
+Brush 训练步骤（Windows + GTX 1050 Ti）
+=====================================
+
+Brush 是 GUI，本阶段不做成静默 bat。下载：
+  https://github.com/ArthurBrussee/brush/releases
+  选 brush-app-x86_64-pc-windows-msvc.zip，解压后运行 brush.exe
+
+前置
+----
+已跑通：
+  01_extract_frames.bat
+  02_run_colmap.bat
+
+确认存在：
+  %SPLAT_ROOT%\%JOB_ID%\colmap\images\*.jpg
+  %SPLAT_ROOT%\%JOB_ID%\colmap\sparse\0\cameras.bin
+  %SPLAT_ROOT%\%JOB_ID%\colmap\sparse\0\images.bin
+  %SPLAT_ROOT%\%JOB_ID%\colmap\sparse\0\points3D.bin
+
+操作
+----
+1. 打开 Brush。
+2. 打开 / 加载数据集：选择「colmap」文件夹
+     即：...\cache\splat\jobs\{JOB_ID}\colmap
+   （该目录下应同时有 images 与 sparse）
+3. 加载后出现设置面板时（Brush 0.3+）：
+   - 把最大 splat 数量先设到 200000～500000（4G 显存宁可低）
+   - 其它先默认
+4. 开始训练。1050 Ti 可能非常慢，可以挂机。
+5. 满意后导出 PLY 到：
+     ...\jobs\{JOB_ID}\brush_export\point_cloud.ply
+6. 运行 mark_ready.bat（或手动改 status.json 为 ready）
+
+验收
+----
+用 Brush 自己或其它查看器打开 point_cloud.ply，能拖转即 PoC 成功。
+
+若爆显存 / 驱动崩溃
+----
+- 回到 config.local.bat：FRAME_MAX_SIDE=640 或 720，TARGET_FRAMES=40
+- 重跑 01 → 02 → Brush，并进一步降低 splat 上限
+
+以后接相册
+----
+网站只负责选视频与展示；本目录脚本由本机 Worker 调用。
+换 4060 时仍可沿用同一 jobs 目录结构。

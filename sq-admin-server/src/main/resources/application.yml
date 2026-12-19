@@ -149,7 +149,26 @@ album:
   thumbPath: D:/uploadPath/album/cache/thumb
   # 视频浏览代理片（480p/720p/1080p），与原片目录分离，不入库、不在相册列表显示
   proxyPath: D:/uploadPath/album/cache/proxy
+  # 本机 3D 高斯重建产物（jobs/{photoId}/）
+  splatPath: D:/uploadPath/album/cache/splat
   localRoot: D:/uploadPath/album
+  splat:
+    enabled: true
+    concurrency: 1
+    # 请在 application-local.yml 覆盖为本机绝对路径
+    pipelineScript: ""
+    colmapPath: ""
+    brushPath: ""
+    # 按 nvidia-smi 自动适配帧数/分辨率/splat；下面 0 表示不手动覆盖
+    autoAdapt: true
+    colmapDevice: auto
+    targetFrames: 0
+    frameMaxSide: 0
+    maxSplats: 0
+    totalSteps: 0
+    maxResolution: 0
+    brushExtraArgs: ""
+    timeoutHours: 24
   videoProxy:
     concurrency: 1
     crf480: 28

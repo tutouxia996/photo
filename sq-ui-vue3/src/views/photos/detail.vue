@@ -99,6 +99,7 @@
               <el-dropdown-item command="all">全部</el-dropdown-item>
               <el-dropdown-item command="1">仅图片</el-dropdown-item>
               <el-dropdown-item command="2">仅视频</el-dropdown-item>
+              <el-dropdown-item command="3">仅 3D</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -281,6 +282,7 @@
               <el-icon :size="14"><VideoPlay /></el-icon>
               <span v-if="formatDuration(item.duration)" class="video-duration">{{ formatDuration(item.duration) }}</span>
             </div>
+            <div v-else-if="item.fileType === 3" class="splat-mark" title="本地 3D">3D</div>
             <div v-if="isPanoPhoto(item)" class="pano-mark" title="360 全景">360</div>
             <div
               v-if="item.aestheticScore != null"
@@ -393,6 +395,18 @@
             @click="onItemCtxDraw"
           >AI 出图</button>
           <button v-if="canEditAlbum" type="button" class="ctx-item" @click="onItemCtxSetCover">设置为相册封面</button>
+          <button
+            v-if="canEditAlbum && ctxTargetPhoto && ctxTargetPhoto.fileType === 2"
+            type="button"
+            class="ctx-item"
+            @click="onItemCtxSplat"
+          >生成本地 3D</button>
+          <button
+            v-if="ctxTargetPhoto && ctxTargetPhoto.fileType === 3"
+            type="button"
+            class="ctx-item"
+            @click="onItemCtxSplat"
+          >查看 3D</button>
           <template v-if="canEditAlbum">
             <div class="ctx-divider"></div>
             <button type="button" class="ctx-item danger" @click="onItemCtxRemoveFromAlbum">从当前相册移除</button>
@@ -729,6 +743,16 @@
                       </template>
                     </el-dropdown>
                     <span v-if="videoPlayHint" class="media-video-hint">{{ videoPlayHint }}</span>
+                    <span class="media-tool-sep" aria-hidden="true" />
+                    <button
+                      v-if="canEditAlbum"
+                      type="button"
+                      class="media-tool-btn"
+                      title="本机 3D 高斯重建（1050 Ti 可能很慢）"
+                      @click="openSplatDialog(currentMedia)"
+                    >
+                      3D
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1039,6 +1063,56 @@
       :album-id="album.albumId || albumId"
       :album-name="album.albumName || ''"
     />
+
+    <el-dialog
+      v-model="splatOpen"
+      title="本机 3D 重建"
+      width="860px"
+      top="6vh"
+      append-to-body
+      destroy-on-close
+      :z-index="4300"
+      class="splat-job-dialog"
+      @closed="onSplatDialogClosed"
+    >
+      <div v-if="splatPhoto" class="splat-job-body">
+        <div class="splat-job-meta">
+          <div class="splat-job-name" :title="splatPhoto.fileName">{{ splatPhoto.fileName || ('#' + splatPhoto.photoId) }}</div>
+          <div class="splat-job-status">
+            <span class="label">状态</span>
+            <span class="value">{{ splatStatusText }}</span>
+          </div>
+          <div v-if="splatStatus?.step" class="splat-job-status">
+            <span class="label">步骤</span>
+            <span class="value">{{ splatStatus.step }}</span>
+          </div>
+          <div class="splat-job-msg">{{ splatStatus?.message || splatStatus?.hint || '—' }}</div>
+          <div class="splat-job-tip">重建成功后会自动写入当前相册（带「3D」标记）。1050 Ti 会较慢，可关弹窗稍后查看。</div>
+        </div>
+        <div v-if="splatStatus?.plyReady" class="splat-job-viewer">
+          <SplatPlyViewer :photo-id="splatPhoto.photoId" />
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="splatOpen = false">关闭</el-button>
+        <el-button
+          v-if="splatStatus?.status === 'running' || splatStatus?.status === 'pending'"
+          @click="onCancelSplat"
+        >取消</el-button>
+        <el-button
+          v-if="splatStatus?.plyReady && canEditAlbum"
+          type="danger"
+          plain
+          @click="onDeleteSplat"
+        >删除产物</el-button>
+        <el-button
+          v-if="canEditAlbum && splatStatus?.status !== 'running' && splatStatus?.status !== 'pending'"
+          type="primary"
+          :loading="splatStarting"
+          @click="onStartSplat"
+        >{{ splatStatus?.plyReady ? '重新重建' : '开始重建' }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -1046,13 +1120,14 @@
 import { ElMessageBox } from 'element-plus'
 import { isExternal } from '@/utils/validate'
 import { getAlbum, updateAlbum, listAlbum, addAlbum } from '@/api/photos/album'
-import { listPhoto, uploadPhoto, delPhoto, updatePhoto, listDrawPresets, drawPhoto, drawPhotoBatch, getVideoProxyStatus, ensureVideoProxy } from '@/api/photos/photo'
+import { listPhoto, uploadPhoto, delPhoto, updatePhoto, listDrawPresets, drawPhoto, drawPhotoBatch, getVideoProxyStatus, ensureVideoProxy, getSplatStatus, startSplatJob, cancelSplatJob, deleteSplatJob } from '@/api/photos/photo'
 import { videoPlaySrc } from '@/utils/videoProxy'
 import { photoMediumSrc, photoOriginalSrc } from '@/utils/photoMedia'
 import usePhotoScoreStore from '@/store/modules/photoScore'
 import useAlbumDownloadStore from '@/store/modules/albumDownload'
 import PhotoSphereViewer from '@/components/PhotoSphereViewer/index.vue'
 import ShareAlbumDialog from '@/components/ShareAlbumDialog/index.vue'
+import SplatPlyViewer from '@/components/SplatPlyViewer/index.vue'
 import FilmFrame from '@/components/FilmFrame/index.vue'
 import FilmLoupe from '@/components/FilmLoupe/index.vue'
 import { getStockPreset, presetKey, STOCK_PRESETS } from '@/utils/spektra/stocks'
@@ -1313,7 +1388,7 @@ const IMAGE_MAX_SCALE = 4
 const albumId = computed(() => route.params.albumId)
 
 const typeFilterLabel = computed(() => {
-  const map = { all: '全部', 1: '仅图片', 2: '仅视频' }
+  const map = { all: '全部', 1: '仅图片', 2: '仅视频', 3: '仅 3D' }
   return map[typeFilter.value] || '全部'
 })
 
@@ -1352,6 +1427,7 @@ const detailTypeText = computed(() => {
   const p = detailPhoto.value
   if (!p) return '-'
   if (p.fileType === 2) return '视频'
+  if (p.fileType === 3) return '3D 模型'
   return isPanoPhoto(p) ? '360 全景' : '图片'
 })
 
@@ -1536,6 +1612,158 @@ const videoPlayHint = computed(() => {
   }
   return `浏览档未就绪，实际播放 ${label}`
 })
+
+/** 本机 3D 高斯重建弹窗 */
+const splatOpen = ref(false)
+const splatPhoto = ref(null)
+const splatStatus = ref(null)
+const splatStarting = ref(false)
+let splatPollTimer = null
+
+const splatStatusText = computed(() => {
+  const s = splatStatus.value?.status
+  const map = {
+    none: '未开始',
+    pending: '排队中',
+    running: '重建中',
+    ready: '已完成',
+    failed: '失败',
+    cancelled: '已取消'
+  }
+  return map[s] || (s || '未知')
+})
+
+function stopSplatPoll() {
+  if (splatPollTimer) {
+    clearInterval(splatPollTimer)
+    splatPollTimer = null
+  }
+}
+
+async function refreshSplatStatus() {
+  const photo = splatPhoto.value
+  if (!photo?.photoId) return
+  try {
+    const prev = splatStatus.value?.status
+    const res = await getSplatStatus(photo.photoId)
+    splatStatus.value = res?.data || res || null
+    const st = splatStatus.value?.status
+    if (st !== 'running' && st !== 'pending') {
+      stopSplatPoll()
+    }
+    // 重建完成并写入相册后刷新网格，让 3D 条目出现
+    if (st === 'ready' && prev && prev !== 'ready' && splatStatus.value?.resultPhotoId) {
+      loadPhotos(true)
+    }
+  } catch (e) {
+    splatStatus.value = {
+      status: 'failed',
+      message: e?.message || '无法获取重建状态'
+    }
+    stopSplatPoll()
+  }
+}
+
+function startSplatPoll() {
+  stopSplatPoll()
+  splatPollTimer = setInterval(() => {
+    refreshSplatStatus()
+  }, 5000)
+}
+
+async function openSplatDialog(item) {
+  if (!item || (item.fileType !== 2 && item.fileType !== 3)) {
+    proxy.$modal.msgWarning('请选择视频或 3D 模型')
+    return
+  }
+  splatPhoto.value = item
+  splatOpen.value = true
+  splatStatus.value = null
+  await refreshSplatStatus()
+  const st = splatStatus.value?.status
+  if (st === 'running' || st === 'pending') {
+    startSplatPoll()
+  }
+}
+
+function onSplatDialogClosed() {
+  stopSplatPoll()
+  splatPhoto.value = null
+  splatStatus.value = null
+  splatStarting.value = false
+}
+
+function onItemCtxSplat() {
+  const item = ctxTargetPhoto.value
+  closeCtxMenu()
+  if (!item) return
+  openSplatDialog(item)
+}
+
+async function onStartSplat() {
+  const photo = splatPhoto.value
+  if (!photo?.photoId) return
+  if (splatStatus.value?.plyReady) {
+    try {
+      await ElMessageBox.confirm('将重新本机重建并覆盖现有 3D 产物，是否继续？', '系统提示', {
+        type: 'warning',
+        confirmButtonText: '重新重建',
+        cancelButtonText: '取消'
+      })
+    } catch (_) {
+      return
+    }
+  }
+  splatStarting.value = true
+  try {
+    const res = await startSplatJob(photo.photoId)
+    splatStatus.value = res?.data || res || null
+    proxy.$modal.msgSuccess('已开始本机重建')
+    const st = splatStatus.value?.status
+    if (st === 'running' || st === 'pending') {
+      startSplatPoll()
+    }
+  } catch (e) {
+    proxy.$modal.msgError(e?.message || '启动失败')
+  } finally {
+    splatStarting.value = false
+  }
+}
+
+async function onCancelSplat() {
+  const photo = splatPhoto.value
+  if (!photo?.photoId) return
+  try {
+    const res = await cancelSplatJob(photo.photoId)
+    splatStatus.value = res?.data || res || null
+    stopSplatPoll()
+    proxy.$modal.msgSuccess('已请求取消')
+  } catch (e) {
+    proxy.$modal.msgError(e?.message || '取消失败')
+  }
+}
+
+async function onDeleteSplat() {
+  const photo = splatPhoto.value
+  if (!photo?.photoId) return
+  try {
+    await ElMessageBox.confirm('确认删除本机 3D 产物、相册中的 3D 条目与任务记录吗？', '系统提示', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消'
+    })
+  } catch (_) {
+    return
+  }
+  try {
+    await deleteSplatJob(photo.photoId)
+    await refreshSplatStatus()
+    loadPhotos(true)
+    proxy.$modal.msgSuccess('已删除')
+  } catch (e) {
+    proxy.$modal.msgError(e?.message || '删除失败')
+  }
+}
 
 function applySourceMeta(data) {
   const w = Number(data?.sourceWidth) || 0
@@ -2549,6 +2777,10 @@ function resetImageTransform() {
 }
 
 function openViewer(item) {
+  if (item?.fileType === 3) {
+    openSplatDialog(item)
+    return
+  }
   unlockProjectorSound()
   const idx = photoList.value.findIndex(p => p.photoId === item.photoId)
   mediaIndex.value = idx >= 0 ? idx : 0
@@ -3084,6 +3316,7 @@ onBeforeUnmount(() => {
   if (imagePaintRaf) cancelAnimationFrame(imagePaintRaf)
   if (wheelZoomRaf) cancelAnimationFrame(wheelZoomRaf)
   if (zoomLabelRaf) cancelAnimationFrame(zoomLabelRaf)
+  stopSplatPoll()
   closeCtxMenu()
 })
 
@@ -3367,6 +3600,22 @@ init()
   font-size: 11px;
   line-height: 1;
   font-variant-numeric: tabular-nums;
+}
+
+.splat-mark {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 10px;
+  background: rgba(16, 120, 96, 0.9);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 20px;
+  z-index: 1;
 }
 
 .video-duration {
@@ -4588,5 +4837,58 @@ body > .el-overlay:has(.above-media-draw-dialog) {
 .upload-fade-enter-from,
 .upload-fade-leave-to {
   opacity: 0;
+}
+
+.splat-job-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.splat-job-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.splat-job-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: #303133;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.splat-job-status {
+  display: flex;
+  gap: 10px;
+  font-size: 13px;
+  color: #606266;
+}
+
+.splat-job-status .label {
+  width: 36px;
+  color: #909399;
+}
+
+.splat-job-msg {
+  font-size: 13px;
+  color: #303133;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.splat-job-tip {
+  font-size: 12px;
+  color: #909399;
+  line-height: 1.45;
+}
+
+.splat-job-viewer {
+  height: min(58vh, 560px);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #111;
 }
 </style>

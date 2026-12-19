@@ -34,7 +34,7 @@ public class BizPhoto implements Serializable {
 
     private Long fileSize;
 
-    /** 文件类型：1图片 2视频 */
+    /** 文件类型：1图片 2视频 3本地3D高斯(PLY) */
     private Integer fileType;
 
     /** 是否360全景：1是 0否 空未检测 */

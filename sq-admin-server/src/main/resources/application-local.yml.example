@@ -7,6 +7,19 @@
 # 数据库账号见 application-mysql-dev.yml（开发）或 application-mysql-deploy.yml（部署），勿写在本文件
 
 album:
+  # 本机 3D 高斯（选相册视频 → 1050 Ti 慢速重建）。路径按本机修改。
+  splat:
+    enabled: true
+    pipelineScript: D:/work/学习/相册网站/splat-worker/run_pipeline.ps1
+    colmapPath: D:/tools/COLMAP/bin/colmap.exe
+    brushPath: D:/tools/brush/brush_app.exe
+    autoAdapt: true
+    colmapDevice: auto
+    targetFrames: 0
+    frameMaxSide: 0
+    maxSplats: 0
+    totalSteps: 0
+    maxResolution: 0
   map:
     type: amap
     webKey: 请填写你的高德Web服务Key

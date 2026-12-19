@@ -107,6 +107,56 @@ export function ensureVideoProxy(photoId, quality = '480p', fps = 30) {
   })
 }
 
+/** 本机 3D 高斯重建状态 */
+export function getSplatStatus(photoId) {
+  return request({
+    url: '/album/photo/splat/' + photoId + '/status',
+    method: 'get',
+    timeout: 60000,
+    silent: true
+  })
+}
+
+/** 启动本机 3D 重建（后台慢任务） */
+export function startSplatJob(photoId) {
+  return request({
+    url: '/album/photo/splat/' + photoId + '/start',
+    method: 'post',
+    timeout: 60000,
+    showActionLoading: false
+  })
+}
+
+/** 取消本机 3D 重建 */
+export function cancelSplatJob(photoId) {
+  return request({
+    url: '/album/photo/splat/' + photoId + '/cancel',
+    method: 'post',
+    timeout: 60000,
+    showActionLoading: false
+  })
+}
+
+/** 删除本机 3D 产物 */
+export function deleteSplatJob(photoId) {
+  return request({
+    url: '/album/photo/splat/' + photoId,
+    method: 'delete',
+    timeout: 60000
+  })
+}
+
+/** 拉取 PLY 为 Blob（带鉴权） */
+export function fetchSplatPlyBlob(photoId) {
+  return request({
+    url: '/album/photo/splat/' + photoId + '/ply',
+    method: 'get',
+    responseType: 'blob',
+    timeout: 600000,
+    silent: true
+  })
+}
+
 /** 按同相册权威 GPS 时间插值，为无坐标媒体补估计位置 */
 export function fallbackLocateAlbum(albumId) {
   return request({

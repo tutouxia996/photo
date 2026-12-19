@@ -30,12 +30,20 @@ public class AlbumProperties {
      */
     private String proxyPath = "D:/uploadPath/album/cache/proxy";
 
+    /**
+     * 本地 3D 高斯重建产物根目录（jobs 子目录按 photoId）。
+     * 例如 D:/uploadPath/album/cache/splat
+     */
+    private String splatPath = "D:/uploadPath/album/cache/splat";
+
     /** 本地文件访问根目录（资源映射） */
     private String localRoot = "D:/uploadPath/album";
 
     private Thumb thumb = new Thumb();
 
     private VideoProxy videoProxy = new VideoProxy();
+
+    private SplatConfig splat = new SplatConfig();
 
     private MapConfig map = new MapConfig();
 
@@ -136,6 +144,50 @@ public class AlbumProperties {
         private long timeoutSecondsPerGb = 2400L;
         private long timeoutMinSeconds = 1800L;
         private long timeoutMaxSeconds = 43200L;
+    }
+
+    /**
+     * 本机 3DGS。默认 autoAdapt=true：由 Worker 检测显卡自动选帧数/分辨率/splat 上限。
+     * 真正训练在 splat-worker 脚本中执行，Java 只负责任务与状态。
+     */
+    @Data
+    public static class SplatConfig {
+        /** 总开关；关闭后前端只提示未启用 */
+        private boolean enabled = true;
+        /** 同时重建任务数（家用建议 1） */
+        private int concurrency = 1;
+        /**
+         * 管线脚本绝对路径（推荐 PowerShell）。
+         * 例：D:/work/学习/相册网站/splat-worker/run_pipeline.ps1
+         */
+        private String pipelineScript = "";
+        /** COLMAP 的 colmap.exe 绝对路径 */
+        private String colmapPath = "";
+        /** Brush CLI（brush.exe / brush_app.exe）绝对路径 */
+        private String brushPath = "";
+        /**
+         * 按 nvidia-smi / WMI 自动适配抽帧与 Brush 参数。
+         * 为 true 时下面各项传 0 表示交给脚本；非 0 则作为手动覆盖。
+         */
+        private boolean autoAdapt = true;
+        /** COLMAP 设备：auto / cpu / gpu */
+        private String colmapDevice = "auto";
+        /** 抽帧目标数量；autoAdapt 下 0=自动 */
+        private int targetFrames = 0;
+        /** 抽帧长边像素；0=自动 */
+        private int frameMaxSide = 0;
+        /** Brush --max-splats；0=自动 */
+        private int maxSplats = 0;
+        /** Brush 训练步数；0=自动 */
+        private int totalSteps = 0;
+        /** Brush --max-resolution；0=自动 */
+        private int maxResolution = 0;
+        /**
+         * 追加传给 Brush 的参数（空格分隔），用于兼容不同 CLI 版本。
+         */
+        private String brushExtraArgs = "";
+        /** 单任务最长小时数，超时标记 failed */
+        private long timeoutHours = 24;
     }
 
     @Data

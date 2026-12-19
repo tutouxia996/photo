@@ -82,3 +82,7 @@ weights/clip/*.pt
 weights/**/*.pt
 *.pt
 !**/README.md
+
+# 3D 高斯本机 Worker（本地路径与任务产物勿提交）
+splat-worker/config.local.bat
+splat-worker/jobs/
