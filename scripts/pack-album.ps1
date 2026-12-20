@@ -241,11 +241,45 @@ try {
         $templateRoot = Join-Path $root "scripts\deploy-template"
         if (Test-Path $templateBin) {
             New-Item -ItemType Directory -Force -Path $deployBin | Out-Null
-        Get-ChildItem -LiteralPath $templateBin -Filter "*.bat" -File | ForEach-Object {
-            $destBat = Join-Path $deployBin $_.Name
-            Copy-Item -LiteralPath $_.FullName -Destination $destBat -Force
-            Write-Host "    Synced $destBat"
+            Get-ChildItem -LiteralPath $templateBin -File | Where-Object {
+                $_.Extension -in @('.bat', '.ps1')
+            } | ForEach-Object {
+                $destBat = Join-Path $deployBin $_.Name
+                Copy-Item -LiteralPath $_.FullName -Destination $destBat -Force
+                Write-Host "    Synced $destBat"
+            }
         }
+
+        # 本机 3D：安装包 + Worker + SQL（部署机双击 install-3dgs.bat）
+        $pkgSrc = Join-Path $root "tools\3dgs-packages"
+        $pkgDst = Join-Path $DeployDir "3dgs-packages"
+        if (Test-Path $pkgSrc) {
+            New-Item -ItemType Directory -Force -Path $pkgDst | Out-Null
+            Get-ChildItem -LiteralPath $pkgSrc -File | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $pkgDst $_.Name) -Force
+                Write-Host "    Synced 3dgs-packages\$($_.Name)"
+            }
+        } else {
+            Write-Host "    [WARN] missing $pkgSrc (3D offline packages)" -ForegroundColor Yellow
+        }
+        $workerSrcDir = Join-Path $root "splat-worker"
+        $workerDstDir = Join-Path $DeployDir "splat-worker"
+        if (Test-Path $workerSrcDir) {
+            New-Item -ItemType Directory -Force -Path $workerDstDir | Out-Null
+            foreach ($name in @("run_pipeline.ps1", "README.md", "config.example.bat", "01_extract_frames.bat", "02_run_colmap.bat", "03_hint_brush.txt", "mark_ready.bat")) {
+                $src = Join-Path $workerSrcDir $name
+                if (Test-Path $src) {
+                    Copy-Item -LiteralPath $src -Destination (Join-Path $workerDstDir $name) -Force
+                    Write-Host "    Synced splat-worker\$name"
+                }
+            }
+        }
+        $sqlSrc = Join-Path $root "doc\db\album_add_splat_job.sql"
+        $dbDst = Join-Path $DeployDir "db"
+        if (Test-Path $sqlSrc) {
+            New-Item -ItemType Directory -Force -Path $dbDst | Out-Null
+            Copy-Item -LiteralPath $sqlSrc -Destination (Join-Path $dbDst "album_add_splat_job.sql") -Force
+            Write-Host "    Synced db\album_add_splat_job.sql"
         }
         $deployResources = Join-Path $DeployDir "resources"
         $templateResources = Join-Path $templateRoot "resources"

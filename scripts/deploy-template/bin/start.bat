@@ -4,7 +4,7 @@ setlocal EnableExtensions
 REM ============================================================
 REM  Edit FFMPEG_DIR if needed. Pure ASCII only (GBK-safe on CN Windows).
 REM ============================================================
-set "FFMPEG_DIR=D:\ffmpeg\bin"
+set "FFMPEG_DIR=E:\ffmpeg\bin"
 set "JAVA_HEAP=-Xms1g -Xmx2g -XX:+UseG1GC"
 REM ============================================================
 

@@ -6,25 +6,33 @@ spring:
     password: 123456
 
 sq:
-  profile: D:/uploadPath
+  # 部署机默认 E:（与开发机 D: 对调）
+  profile: E:/uploadPath
 
 album:
-  uploadPath: D:/uploadPath/album/upload
-  thumbPath: D:/uploadPath/album/cache/thumb
-  proxyPath: D:/uploadPath/album/cache/proxy
-  splatPath: D:/uploadPath/album/cache/splat
-  localRoot: D:/uploadPath/album
-  # 本机 3D 高斯（选相册视频重建）。路径按本机修改；详见 doc/3D高斯重建-1050Ti.md
+  uploadPath: E:/uploadPath/album/upload
+  thumbPath: E:/uploadPath/album/cache/thumb
+  proxyPath: E:/uploadPath/album/cache/proxy
+  splatPath: E:/uploadPath/album/cache/splat
+  localRoot: E:/uploadPath/album
+  # 本机 3D 高斯：推荐先运行 bin\install-3dgs.bat（默认装到 E:，并改写下列路径）
+  ffmpegPath: E:/ffmpeg/bin/ffmpeg.exe
+  ffprobePath: E:/ffmpeg/bin/ffprobe.exe
   splat:
     enabled: true
-    pipelineScript: D:/work/学习/相册网站/splat-worker/run_pipeline.ps1
-    colmapPath: D:/tools/COLMAP/bin/colmap.exe
-    brushPath: D:/tools/brush/brush.exe
-    targetFrames: 60
-    frameMaxSide: 720
-    maxSplats: 300000
-    totalSteps: 7000
-    maxResolution: 720
+    concurrency: 1
+    # pipelineScript 由 install-3dgs.bat 写成部署包内绝对路径
+    pipelineScript: E:/相册网站-部署包/splat-worker/run_pipeline.ps1
+    colmapPath: E:/tools/COLMAP/bin/colmap.exe
+    brushPath: E:/tools/brush/brush_app.exe
+    autoAdapt: true
+    colmapDevice: auto
+    targetFrames: 0
+    frameMaxSide: 0
+    maxSplats: 0
+    totalSteps: 0
+    maxResolution: 0
+    timeoutHours: 24
   map:
     type: amap
     # Web 服务 Key：地点搜索、逆地理等后端调用

@@ -89,3 +89,6 @@ splat-worker/jobs/
 
 # 3D 工具解压目录勿提交（安装包在 tools/3dgs-packages/*.zip，走 LFS）
 # 本机解压到 D:/tools/COLMAP、D:/tools/brush、D:/ffmpeg 即可
+# 部署模板内一键安装产生的副本勿提交
+scripts/deploy-template/splat-worker/
+scripts/deploy-template/3dgs-packages/
