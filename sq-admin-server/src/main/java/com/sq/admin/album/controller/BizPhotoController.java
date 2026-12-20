@@ -342,16 +342,47 @@ public class BizPhotoController extends BaseController {
     @PreAuthorize("@ss.hasAnyPermi('album:photo:edit,album:album:edit')")
     @Log(title = "本地3D重建", businessType = BusinessType.UPDATE)
     @PostMapping("/splat/{photoId}/start")
-    public AjaxResult splatStart(@PathVariable Long photoId) {
+    public AjaxResult splatStart(@PathVariable Long photoId,
+                                 @RequestParam(value = "quality", required = false, defaultValue = "balanced") String quality,
+                                 @RequestParam(value = "inputType", required = false, defaultValue = "auto") String inputType,
+                                 @RequestParam(value = "extraPhotoIds", required = false) java.util.List<Long> extraPhotoIds) {
         BizPhoto photo = photoService.getById(photoId);
         if (photo == null) {
             return error("媒体不存在");
         }
-        AjaxResult deny = requireAlbumEditable(photo.getAlbumId());
+        // 3D 条目：用关联源视频做相册权限校验（与 service 内 resolve 一致）
+        Long albumCheckId = photo.getAlbumId();
+        if (photo.getFileType() != null && photo.getFileType() == 3 && photo.getSourcePhotoId() != null) {
+            BizPhoto source = photoService.getById(photo.getSourcePhotoId());
+            if (source != null && source.getAlbumId() != null) {
+                albumCheckId = source.getAlbumId();
+            }
+        }
+        AjaxResult deny = requireAlbumEditable(albumCheckId);
         if (deny != null) {
             return deny;
         }
-        return success(splatJobService.start(photoId, getUsername()));
+        return success(splatJobService.start(photoId, getUsername(), quality, inputType, extraPhotoIds));
+    }
+
+    /** 导入外部 PLY（如 OOOSplat final.ply）到相册 */
+    @PreAuthorize("@ss.hasAnyPermi('album:photo:edit,album:album:edit,album:photo:add')")
+    @Log(title = "导入3D高斯", businessType = BusinessType.INSERT)
+    @PostMapping("/splat/import")
+    public AjaxResult splatImport(@RequestParam("albumId") Long albumId,
+                                  @RequestParam(value = "sourcePhotoId", required = false) Long sourcePhotoId,
+                                  @RequestParam("file") org.springframework.web.multipart.MultipartFile file) {
+        AjaxResult deny = requireAlbumEditable(albumId);
+        if (deny != null) {
+            return deny;
+        }
+        try {
+            return success(splatJobService.importPly(albumId, file, sourcePhotoId, getUsername()));
+        } catch (IllegalArgumentException e) {
+            return error(e.getMessage());
+        } catch (Exception e) {
+            return error("导入失败: " + e.getMessage());
+        }
     }
 
     /** 取消进行中的重建（尽力结束本机进程） */

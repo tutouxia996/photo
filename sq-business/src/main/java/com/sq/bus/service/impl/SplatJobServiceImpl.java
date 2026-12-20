@@ -19,14 +19,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.web.multipart.MultipartFile;
 
 import javax.annotation.PreDestroy;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -126,10 +130,17 @@ public class SplatJobServiceImpl implements ISplatJobService {
         BizPhoto albumPly = findAlbumSplatPhoto(sourceId);
         if (albumPly != null) {
             vo.setResultPhotoId(albumPly.getPhotoId());
+        } else {
+            // 外部导入的独立 3D 条目（无 source 视频）
+            BizPhoto self = photoService.getById(photoId);
+            if (self != null && self.getFileType() != null && self.getFileType() == FILE_TYPE_SPLAT) {
+                vo.setResultPhotoId(self.getPhotoId());
+                albumPly = self;
+            }
         }
         BizSplatJob job = latestJob(sourceId);
         if (job == null) {
-            File ply = resolvePlyFile(sourceId);
+            File ply = resolvePlyFile(photoId);
             if (ply != null && ply.isFile()) {
                 vo.setStatus(STATUS_READY);
                 vo.setStep("done");
@@ -150,7 +161,8 @@ public class SplatJobServiceImpl implements ISplatJobService {
     }
 
     @Override
-    public SplatJobStatusVo start(Long photoId, String operator) {
+    public SplatJobStatusVo start(Long photoId, String operator, String quality, String inputType,
+                                  java.util.List<Long> extraPhotoIds) {
         AlbumProperties.SplatConfig cfg = albumProperties.getSplat();
         if (cfg == null || !cfg.isEnabled()) {
             SplatJobStatusVo vo = status(photoId);
@@ -158,6 +170,8 @@ public class SplatJobServiceImpl implements ISplatJobService {
             vo.setMessage("本地 3D 重建未启用（album.splat.enabled=false）");
             return vo;
         }
+        final String qualityNorm = normalizeQuality(quality);
+        final String inputTypeNorm = normalizeInputType(inputType);
         if (StringUtils.isEmpty(cfg.getPipelineScript())) {
             SplatJobStatusVo vo = status(photoId);
             vo.setStatus(STATUS_FAILED);
@@ -225,6 +239,16 @@ public class SplatJobServiceImpl implements ISplatJobService {
             return vo;
         }
 
+        java.util.List<File> extraVideos;
+        try {
+            extraVideos = resolveExtraVideos(photo, extraPhotoIds);
+        } catch (IllegalArgumentException ex) {
+            SplatJobStatusVo vo = status(sourceId);
+            vo.setStatus(STATUS_FAILED);
+            vo.setMessage(ex.getMessage());
+            return vo;
+        }
+
         BizSplatJob existing = latestJob(sourceId);
         if (existing != null && (STATUS_PENDING.equals(existing.getStatus()) || STATUS_RUNNING.equals(existing.getStatus()))) {
             return toVo(existing, true);
@@ -255,7 +279,10 @@ public class SplatJobServiceImpl implements ISplatJobService {
         job.setAlbumId(photo.getAlbumId());
         job.setStatus(STATUS_PENDING);
         job.setStep("queued");
-        job.setMessage("已排队，等待本机 Worker");
+        String queueMsg = extraVideos.isEmpty()
+                ? "已排队，等待本机 Worker"
+                : ("已排队（主视频 + " + extraVideos.size() + " 段补拍）");
+        job.setMessage(queueMsg);
         job.setJobDir(jobDirPath);
         job.setPlyRel("point_cloud.ply");
         job.setCoverRel(null);
@@ -265,8 +292,210 @@ public class SplatJobServiceImpl implements ISplatJobService {
         splatJobMapper.insert(job);
 
         final Long jobId = job.getJobId();
-        executor.execute(() -> runPipeline(jobId, sourceId, video, script, cfg));
+        final java.util.List<File> extrasFinal = extraVideos;
+        final java.util.List<Long> extraIdsFinal = extraPhotoIds == null
+                ? java.util.Collections.<Long>emptyList()
+                : new java.util.ArrayList<Long>(extraPhotoIds);
+        executor.execute(() -> runPipeline(jobId, sourceId, video, extrasFinal, extraIdsFinal, script, cfg, qualityNorm, inputTypeNorm));
         return status(sourceId);
+    }
+
+    /**
+     * 供 Worker GPS 定尺：每段视频的路径与相册坐标（至少两段有效且相距足够远才能估米制尺度）。
+     */
+    private void writeVideosMetaJson(File jobDir, Long primaryPhotoId, File primaryVideo,
+                                     java.util.List<Long> extraPhotoIds) {
+        try {
+            com.fasterxml.jackson.databind.node.ObjectNode root = JSON.createObjectNode();
+            com.fasterxml.jackson.databind.node.ArrayNode videos = root.putArray("videos");
+            BizPhoto primary = photoService.getById(primaryPhotoId);
+            appendVideoMeta(videos, 0, primaryPhotoId, primaryVideo, primary);
+            if (extraPhotoIds != null) {
+                int idx = 1;
+                java.util.LinkedHashSet<Long> seen = new java.util.LinkedHashSet<Long>();
+                for (Long id : extraPhotoIds) {
+                    if (id == null || !seen.add(id) || id.equals(primaryPhotoId)) {
+                        continue;
+                    }
+                    BizPhoto p = photoService.getById(id);
+                    if (p == null || p.getFileType() == null || p.getFileType() != 2
+                            || StringUtils.isEmpty(p.getFilePath())) {
+                        continue;
+                    }
+                    File f = new File(p.getFilePath());
+                    if (!f.isFile()) {
+                        continue;
+                    }
+                    appendVideoMeta(videos, idx++, id, f, p);
+                    if (idx > 5) {
+                        break;
+                    }
+                }
+            }
+            File out = new File(jobDir, "videos_meta.json");
+            JSON.writerWithDefaultPrettyPrinter().writeValue(out, root);
+        } catch (Exception e) {
+            log.warn("write videos_meta.json failed: {}", e.getMessage());
+        }
+    }
+
+    private void appendVideoMeta(com.fasterxml.jackson.databind.node.ArrayNode videos, int index,
+                                 Long photoId, File file, BizPhoto photo) {
+        com.fasterxml.jackson.databind.node.ObjectNode node = videos.addObject();
+        node.put("index", index);
+        node.put("photoId", photoId == null ? 0L : photoId);
+        node.put("path", file.getAbsolutePath());
+        if (photo != null && photo.getLatitude() != null && photo.getLongitude() != null) {
+            node.put("lat", photo.getLatitude().doubleValue());
+            node.put("lng", photo.getLongitude().doubleValue());
+        } else {
+            node.putNull("lat");
+            node.putNull("lng");
+        }
+    }
+
+    private java.util.List<File> resolveExtraVideos(BizPhoto primary, java.util.List<Long> extraPhotoIds) {
+        java.util.List<File> out = new java.util.ArrayList<File>();
+        if (extraPhotoIds == null || extraPhotoIds.isEmpty()) {
+            return out;
+        }
+        java.util.LinkedHashSet<Long> seen = new java.util.LinkedHashSet<Long>();
+        for (Long id : extraPhotoIds) {
+            if (id == null || !seen.add(id)) {
+                continue;
+            }
+            if (primary.getPhotoId() != null && primary.getPhotoId().equals(id)) {
+                continue;
+            }
+            BizPhoto p = photoService.getById(id);
+            if (p == null || (p.getDeleted() != null && p.getDeleted() != AlbumDeleted.NORMAL)) {
+                throw new IllegalArgumentException("附加视频不存在: " + id);
+            }
+            if (primary.getAlbumId() != null && p.getAlbumId() != null && !primary.getAlbumId().equals(p.getAlbumId())) {
+                throw new IllegalArgumentException("附加视频必须属于同一相册");
+            }
+            if (p.getFileType() == null || p.getFileType() != 2) {
+                throw new IllegalArgumentException("附加素材必须是视频: " + (p.getFileName() != null ? p.getFileName() : id));
+            }
+            if (StringUtils.isEmpty(p.getFilePath()) || !new File(p.getFilePath()).isFile()) {
+                throw new IllegalArgumentException("找不到附加视频文件: " + (p.getFileName() != null ? p.getFileName() : id));
+            }
+            out.add(new File(p.getFilePath()));
+            if (out.size() >= 5) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    @Override
+    public BizPhoto importPly(Long albumId, MultipartFile file, Long sourcePhotoId, String operator) throws Exception {
+        if (albumId == null) {
+            throw new IllegalArgumentException("缺少 albumId");
+        }
+        if (file == null || file.isEmpty()) {
+            throw new IllegalArgumentException("请上传 PLY 文件");
+        }
+        String original = file.getOriginalFilename();
+        if (StringUtils.isEmpty(original) || !original.toLowerCase(Locale.ROOT).endsWith(".ply")) {
+            throw new IllegalArgumentException("仅支持 .ply 文件（可用 OOOSplat 导出的 final.ply）");
+        }
+        // 简单校验 ply 魔数
+        byte[] head = new byte[4];
+        try (java.io.InputStream in = file.getInputStream()) {
+            int n = in.read(head);
+            if (n < 3 || head[0] != 'p' || head[1] != 'l' || head[2] != 'y') {
+                throw new IllegalArgumentException("不是有效的 PLY 文件");
+            }
+        }
+        String uploadRoot = albumProperties.getUploadPath();
+        if (StringUtils.isEmpty(uploadRoot)) {
+            uploadRoot = "D:/uploadPath/album/upload";
+        }
+        String datePath = new SimpleDateFormat("yyyy/MM/dd").format(new Date());
+        File dir = new File(uploadRoot, datePath);
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IllegalStateException("无法创建相册目录: " + dir.getAbsolutePath());
+        }
+        String base = original;
+        int slash = Math.max(base.lastIndexOf('/'), base.lastIndexOf('\\'));
+        if (slash >= 0) {
+            base = base.substring(slash + 1);
+        }
+        String savedName = System.currentTimeMillis() + "_" + PhotoFieldUtils.safeFileName(base, 140);
+        File dest = new File(dir, savedName);
+        file.transferTo(dest);
+
+        BizPhoto source = null;
+        if (sourcePhotoId != null) {
+            source = photoService.getById(resolveSourceVideoId(sourcePhotoId));
+            if (source != null && source.getAlbumId() != null && !source.getAlbumId().equals(albumId)) {
+                throw new IllegalArgumentException("源媒体不属于该相册");
+            }
+        }
+
+        String md5 = md5Hex(dest);
+        String fileUrl = "/album/files/upload/" + datePath + "/" + savedName;
+        Date now = new Date();
+        BizPhoto photo = new BizPhoto();
+        photo.setAlbumId(albumId);
+        photo.setFileName(PhotoFieldUtils.safeFileName(base, 160));
+        photo.setFilePath(dest.getAbsolutePath());
+        photo.setFileUrl(fileUrl);
+        photo.setFileSize(dest.length());
+        photo.setFileType(FILE_TYPE_SPLAT);
+        photo.setOriginType(ORIGIN_SPLAT_3D);
+        photo.setMd5(md5);
+        photo.setSortOrder(0);
+        photo.setDeleted(AlbumDeleted.NORMAL);
+        photo.setCreateBy(operator);
+        photo.setCreateTime(now);
+        photo.setUpdateTime(now);
+        photo.setRemark("导入的外部 3D 高斯（如 OOOSplat）");
+        if (source != null) {
+            photo.setSourcePhotoId(source.getPhotoId());
+            photo.setThumbUrl(source.getThumbUrl());
+            photo.setShootTime(source.getShootTime());
+            photo.setLatitude(source.getLatitude());
+            photo.setLongitude(source.getLongitude());
+            photo.setAddress(source.getAddress());
+            photo.setProvince(source.getProvince());
+            photo.setCity(source.getCity());
+            photo.setDistrict(source.getDistrict());
+        }
+        PhotoFieldUtils.clamp(photo);
+        photoService.save(photo);
+        albumService.refreshAlbumStats(albumId);
+        log.info("imported external splat photoId={} albumId={}", photo.getPhotoId(), albumId);
+        return photo;
+    }
+
+    private static String normalizeQuality(String quality) {
+        if (StringUtils.isEmpty(quality)) {
+            return "balanced";
+        }
+        String q = quality.trim().toLowerCase(Locale.ROOT);
+        if ("fast".equals(q) || "quick".equals(q) || "快速".equals(quality.trim())) {
+            return "fast";
+        }
+        if ("fine".equals(q) || "high".equals(q) || "精细".equals(quality.trim())) {
+            return "fine";
+        }
+        return "balanced";
+    }
+
+    private static String normalizeInputType(String inputType) {
+        if (StringUtils.isEmpty(inputType)) {
+            return "auto";
+        }
+        String t = inputType.trim().toLowerCase(Locale.ROOT);
+        if ("pano".equals(t) || "panorama".equals(t) || "erp".equals(t) || "全景".equals(inputType.trim())) {
+            return "pano";
+        }
+        if ("perspective".equals(t) || "normal".equals(t) || "普通".equals(inputType.trim())) {
+            return "perspective";
+        }
+        return "auto";
     }
 
     @Override
@@ -312,9 +541,15 @@ public class SplatJobServiceImpl implements ISplatJobService {
         if (job != null) {
             splatJobMapper.deleteById(job.getJobId());
         }
-        // 同步删除相册内的 3D 条目
+        // 同步删除相册内的 3D 条目（含外部导入的无源视频条目）
         try {
             BizPhoto albumPly = findAlbumSplatPhoto(sourceId);
+            if (albumPly == null) {
+                BizPhoto self = photoService.getById(photoId);
+                if (self != null && self.getFileType() != null && self.getFileType() == FILE_TYPE_SPLAT) {
+                    albumPly = self;
+                }
+            }
             if (albumPly != null) {
                 Long albumId = albumPly.getAlbumId();
                 deleteAlbumPhotoFile(albumPly);
@@ -375,7 +610,10 @@ public class SplatJobServiceImpl implements ISplatJobService {
         return cover.isFile() ? cover : null;
     }
 
-    private void runPipeline(Long jobId, Long photoId, File video, File script, AlbumProperties.SplatConfig cfg) {
+    private void runPipeline(Long jobId, Long photoId, File video, java.util.List<File> extraVideos,
+                             java.util.List<Long> extraPhotoIds,
+                             File script, AlbumProperties.SplatConfig cfg,
+                             String quality, String inputType) {
         BizSplatJob job = splatJobMapper.selectById(jobId);
         if (job == null) {
             semaphore().release();
@@ -399,6 +637,7 @@ public class SplatJobServiceImpl implements ISplatJobService {
         Process process = null;
         boolean keepPly = false;
         try {
+            writeVideosMetaJson(jobDir, photoId, video, extraPhotoIds);
             String ffmpeg = StringUtils.isNotEmpty(albumProperties.getFfmpegPath())
                     ? albumProperties.getFfmpegPath()
                     : ExternalMediaTools.ffmpeg();
@@ -447,6 +686,28 @@ public class SplatJobServiceImpl implements ISplatJobService {
                 cmd.add(String.valueOf(Math.max(0, cfg.getTotalSteps())));
                 cmd.add("-MaxResolution");
                 cmd.add(String.valueOf(Math.max(0, cfg.getMaxResolution())));
+                cmd.add("-Quality");
+                cmd.add(StringUtils.isNotEmpty(quality) ? quality : "balanced");
+                cmd.add("-InputType");
+                cmd.add(StringUtils.isNotEmpty(inputType) ? inputType : "auto");
+                cmd.add("-BrushRetry");
+                cmd.add("1");
+                if (extraVideos != null && !extraVideos.isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    for (File f : extraVideos) {
+                        if (f == null || !f.isFile()) {
+                            continue;
+                        }
+                        if (sb.length() > 0) {
+                            sb.append('|');
+                        }
+                        sb.append(f.getAbsolutePath());
+                    }
+                    if (sb.length() > 0) {
+                        cmd.add("-ExtraVideos");
+                        cmd.add(sb.toString());
+                    }
+                }
                 // 空参数会导致部分环境下 PowerShell 直接异常退出，勿传空串
                 if (StringUtils.isNotEmpty(cfg.getBrushExtraArgs())) {
                     cmd.add("-BrushExtraArgs");
@@ -558,17 +819,38 @@ public class SplatJobServiceImpl implements ISplatJobService {
 
     private void drainProcessOutput(Process process, Long jobId) {
         Charset cs = Charset.forName("GBK");
+        File logFile = null;
+        BizSplatJob seed = splatJobMapper.selectById(jobId);
+        if (seed != null && StringUtils.isNotEmpty(seed.getJobDir())) {
+            logFile = new File(seed.getJobDir(), "job.log");
+        }
+        long lastDbTouch = 0L;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), cs))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (line.length() > 400) {
-                    line = line.substring(0, 400);
+                if (line.length() > 500) {
+                    line = line.substring(0, 500);
                 }
                 log.info("[splat-{}] {}", jobId, line);
-                if (line.contains("[STEP]")) {
+                appendJobLogLine(logFile, line);
+                boolean interesting = line.contains("[STEP]") || line.contains("[PROGRESS]")
+                        || line.contains("[STATUS]") || line.contains("[WARN]");
+                long now = System.currentTimeMillis();
+                // STEP 立即刷库；其它行最多约 1.5s 刷一次，避免打爆 DB
+                if (interesting || now - lastDbTouch > 1500L) {
+                    lastDbTouch = now;
                     BizSplatJob job = splatJobMapper.selectById(jobId);
-                    if (job != null && STATUS_RUNNING.equals(job.getStatus())) {
-                        job.setMessage(line.trim());
+                    if (job == null) {
+                        continue;
+                    }
+                    if (STATUS_RUNNING.equals(job.getStatus()) || STATUS_PENDING.equals(job.getStatus())) {
+                        if (STATUS_PENDING.equals(job.getStatus())) {
+                            job.setStatus(STATUS_RUNNING);
+                        }
+                        if (line.contains("[STEP]") || line.contains("[STATUS]")) {
+                            job.setMessage(truncate(line.trim(), 480));
+                        }
+                        refreshFromStatusJson(job);
                         job.setUpdateTime(new Date());
                         splatJobMapper.updateById(job);
                     }
@@ -576,6 +858,65 @@ public class SplatJobServiceImpl implements ISplatJobService {
             }
         } catch (Exception e) {
             log.debug("splat output drain ended: {}", e.getMessage());
+        }
+    }
+
+    private static void appendJobLogLine(File logFile, String line) {
+        if (logFile == null || line == null) {
+            return;
+        }
+        try {
+            File parent = logFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            String ts = new SimpleDateFormat("HH:mm:ss").format(new Date());
+            String row = "[" + ts + "] " + line + System.lineSeparator();
+            Files.write(logFile.toPath(), row.getBytes(StandardCharsets.UTF_8),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (Exception ignore) {
+            /* ignore */
+        }
+    }
+
+    /** 读取 job.log 尾部（最多 maxBytes / 约 250 行） */
+    private static String readJobLogTail(File jobDir, int maxBytes) {
+        if (jobDir == null || !jobDir.isDirectory()) {
+            return null;
+        }
+        File logFile = new File(jobDir, "job.log");
+        if (!logFile.isFile() || logFile.length() <= 0) {
+            return null;
+        }
+        int limit = Math.max(4096, maxBytes);
+        try (RandomAccessFile raf = new RandomAccessFile(logFile, "r")) {
+            long len = raf.length();
+            long start = Math.max(0L, len - limit);
+            raf.seek(start);
+            byte[] buf = new byte[(int) (len - start)];
+            raf.readFully(buf);
+            String text = new String(buf, StandardCharsets.UTF_8);
+            if (start > 0) {
+                int nl = text.indexOf('\n');
+                if (nl >= 0 && nl + 1 < text.length()) {
+                    text = text.substring(nl + 1);
+                }
+            }
+            // 限制行数，避免前端卡顿
+            String[] lines = text.split("\\R");
+            if (lines.length > 250) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = lines.length - 250; i < lines.length; i++) {
+                    if (sb.length() > 0) {
+                        sb.append('\n');
+                    }
+                    sb.append(lines[i]);
+                }
+                return sb.toString();
+            }
+            return text.trim().isEmpty() ? null : text;
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -609,10 +950,378 @@ public class SplatJobServiceImpl implements ISplatJobService {
             if (root.has("frameCount") && root.get("frameCount").canConvertToInt()) {
                 job.setFrameCount(root.get("frameCount").asInt());
             }
+            // 扩展字段暂存 message 旁：写入 job.remark 不合适；由 toVo 再读一次 status.json
             job.setUpdateTime(new Date());
             splatJobMapper.updateById(job);
         } catch (Exception e) {
             log.debug("read status.json failed: {}", e.getMessage());
+        }
+    }
+
+    private static final String[][] SPLAT_PHASES = {
+            {"analyze", "素材分析"},
+            {"frames", "画面准备"},
+            {"features", "特征提取"},
+            {"match", "图像匹配"},
+            {"sfm", "相机重建"},
+            {"train", "Splat 训练"},
+            {"publish", "结果发布"}
+    };
+    private static final int SPLAT_LOG_MAX = 500;
+
+    private void fillStatusExtras(SplatJobStatusVo vo, BizSplatJob job) {
+        if (vo == null || job == null || StringUtils.isEmpty(job.getJobDir())) {
+            return;
+        }
+        File jobDir = new File(job.getJobDir());
+        File statusFile = new File(jobDir, "status.json");
+        if (statusFile.isFile()) {
+            try {
+                JsonNode root = JSON.readTree(Files.readAllBytes(statusFile.toPath()));
+                if (root.has("registeredImages") && root.get("registeredImages").canConvertToInt()) {
+                    vo.setRegisteredImages(root.get("registeredImages").asInt());
+                }
+                if (root.has("videoCount") && root.get("videoCount").canConvertToInt()) {
+                    vo.setVideoCount(root.get("videoCount").asInt());
+                }
+                if (root.hasNonNull("quality")) {
+                    vo.setQuality(root.get("quality").asText());
+                }
+                if (vo.getFrameCount() == null && root.has("frameCount") && root.get("frameCount").canConvertToInt()) {
+                    vo.setFrameCount(root.get("frameCount").asInt());
+                }
+                if (root.has("metricScaled") && root.get("metricScaled").isBoolean()) {
+                    vo.setMetricScaled(root.get("metricScaled").asBoolean());
+                }
+                if (root.has("metricScale") && root.get("metricScale").isNumber()) {
+                    vo.setMetricScale(root.get("metricScale").asDouble());
+                }
+                if (root.has("progress") && root.get("progress").canConvertToInt()) {
+                    int p = root.get("progress").asInt();
+                    vo.setProgress(Math.max(0, Math.min(100, p)));
+                }
+                if (root.has("points3d") && root.get("points3d").canConvertToInt()) {
+                    vo.setPoints3d(root.get("points3d").asInt());
+                }
+                if (root.has("splatCount") && root.get("splatCount").canConvertToLong()) {
+                    vo.setSplatCount(root.get("splatCount").asLong());
+                }
+                if (root.has("plyBytes") && root.get("plyBytes").canConvertToLong()) {
+                    vo.setPlySizeBytes(root.get("plyBytes").asLong());
+                }
+            } catch (Exception e) {
+                log.debug("fillStatusExtras failed: {}", e.getMessage());
+            }
+        }
+        try {
+            fillLogFields(vo, jobDir);
+        } catch (Exception e) {
+            log.debug("read job.log failed: {}", e.getMessage());
+        }
+        if (vo.getProgress() == null) {
+            vo.setProgress(estimateProgressByStep(vo.getStatus(), vo.getStep()));
+        }
+        fillPhaseFields(vo);
+        fillElapsed(vo, job);
+        fillPlyStats(vo, job);
+    }
+
+    private void fillLogFields(SplatJobStatusVo vo, File jobDir) {
+        String tail = readJobLogTail(jobDir, 160 * 1024);
+        if (StringUtils.isEmpty(tail)) {
+            return;
+        }
+        vo.setLogTail(tail);
+        String[] rawLines = tail.split("\\R");
+        java.util.List<SplatJobStatusVo.SplatLogLineVo> all = new java.util.ArrayList<SplatJobStatusVo.SplatLogLineVo>();
+        for (String raw : rawLines) {
+            if (raw == null || raw.trim().isEmpty()) {
+                continue;
+            }
+            all.add(parseLogLine(raw.trim()));
+        }
+        int total = all.size();
+        vo.setLogTotal(total);
+        int from = Math.max(0, total - SPLAT_LOG_MAX);
+        java.util.List<SplatJobStatusVo.SplatLogLineVo> shown =
+                new java.util.ArrayList<SplatJobStatusVo.SplatLogLineVo>(all.subList(from, total));
+        vo.setLogs(shown);
+        vo.setLogShown(shown.size());
+    }
+
+    private static SplatJobStatusVo.SplatLogLineVo parseLogLine(String raw) {
+        SplatJobStatusVo.SplatLogLineVo line = new SplatJobStatusVo.SplatLogLineVo();
+        String rest = raw;
+        // [HH:mm:ss] ...
+        if (rest.length() >= 10 && rest.charAt(0) == '[' && rest.charAt(9) == ']') {
+            line.setTime(rest.substring(1, 9));
+            rest = rest.substring(10).trim();
+        } else {
+            line.setTime("");
+        }
+        String tag = classifyLogTag(rest);
+        line.setTag(tag);
+        line.setMessage(rest);
+        return line;
+    }
+
+    private static String classifyLogTag(String msg) {
+        if (msg == null) {
+            return "SYSTEM";
+        }
+        String m = msg.toLowerCase(Locale.ROOT);
+        if (m.contains("[brush]") || m.contains("brush ") || m.contains("brush_") || m.contains("splat")
+                || m.contains("training") || m.contains("total-steps") || m.contains("max-splats")) {
+            return "BRUSH";
+        }
+        if (m.contains("colmap") || m.contains("feature_extractor") || m.contains("matcher")
+                || m.contains("mapper") || m.contains("sparse") || m.contains("registered")) {
+            return "COLMAP";
+        }
+        if (m.contains("ffmpeg") || m.contains("extract") || m.contains("抽帧") || m.contains("pano")
+                || m.contains("frame")) {
+            return "FFMPEG";
+        }
+        if (m.contains("gps") || m.contains("定尺") || m.contains("haversine")) {
+            return "GPS";
+        }
+        if (m.contains("[warn]") || m.contains("failed") || m.contains("失败") || m.contains("error")) {
+            return "WARN";
+        }
+        if (m.contains("[step]") || m.contains("[status]") || m.contains("[progress]")) {
+            return "SYSTEM";
+        }
+        return "SYSTEM";
+    }
+
+    private void fillPhaseFields(SplatJobStatusVo vo) {
+        String phaseId = resolvePhaseId(vo.getStatus(), vo.getStep(), vo.getProgress(), vo.getLogTail());
+        vo.setPhaseId(phaseId);
+        String label = phaseLabelOf(phaseId);
+        if (STATUS_READY.equals(vo.getStatus())) {
+            label = "已完成";
+        } else if (STATUS_FAILED.equals(vo.getStatus())) {
+            label = "失败";
+        } else if (STATUS_CANCELLED.equals(vo.getStatus())) {
+            label = "已取消";
+        } else if (STATUS_PENDING.equals(vo.getStatus())) {
+            label = "排队中";
+        }
+        vo.setPhaseLabel(label);
+
+        int activeIdx = phaseIndex(phaseId);
+        boolean failed = STATUS_FAILED.equals(vo.getStatus());
+        boolean ready = STATUS_READY.equals(vo.getStatus());
+        java.util.List<SplatJobStatusVo.SplatPhaseVo> phases = new java.util.ArrayList<SplatJobStatusVo.SplatPhaseVo>();
+        for (int i = 0; i < SPLAT_PHASES.length; i++) {
+            SplatJobStatusVo.SplatPhaseVo p = new SplatJobStatusVo.SplatPhaseVo();
+            p.setId(SPLAT_PHASES[i][0]);
+            p.setLabel(SPLAT_PHASES[i][1]);
+            if (ready) {
+                p.setState("done");
+            } else if (failed) {
+                if (i < activeIdx) {
+                    p.setState("done");
+                } else if (i == activeIdx) {
+                    p.setState("failed");
+                } else {
+                    p.setState("pending");
+                }
+            } else if (i < activeIdx) {
+                p.setState("done");
+            } else if (i == activeIdx) {
+                p.setState("active");
+            } else {
+                p.setState("pending");
+            }
+            phases.add(p);
+        }
+        vo.setPhases(phases);
+    }
+
+    private static String phaseLabelOf(String phaseId) {
+        for (String[] p : SPLAT_PHASES) {
+            if (p[0].equals(phaseId)) {
+                return p[1];
+            }
+        }
+        return "处理中";
+    }
+
+    private static int phaseIndex(String phaseId) {
+        for (int i = 0; i < SPLAT_PHASES.length; i++) {
+            if (SPLAT_PHASES[i][0].equals(phaseId)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    private static String resolvePhaseId(String status, String step, Integer progress, String logTail) {
+        if (STATUS_READY.equals(status) || "done".equals(step)) {
+            return "publish";
+        }
+        if (STATUS_PENDING.equals(status)) {
+            return "analyze";
+        }
+        String s = step == null ? "" : step;
+        if ("init".equals(s) || "gpu_adapt".equals(s) || "queued".equals(s)) {
+            return "analyze";
+        }
+        if ("extract_frames".equals(s) || "frames_ready".equals(s) || "pano_expand".equals(s) || "pano_ready".equals(s)) {
+            return "frames";
+        }
+        if ("brush_train".equals(s) || "brush_retry".equals(s)) {
+            return "train";
+        }
+        if ("gps_scale".equals(s) || "colmap_ready".equals(s) || "bridge_frames".equals(s) || "colmap_retry".equals(s)) {
+            return "sfm";
+        }
+        if ("colmap".equals(s)) {
+            String log = logTail == null ? "" : logTail.toLowerCase(Locale.ROOT);
+            if (log.contains("mapper")) {
+                return "sfm";
+            }
+            if (log.contains("matcher") || log.contains("exhaustive") || log.contains("sequential")) {
+                return "match";
+            }
+            if (log.contains("feature_extractor") || log.contains("feature")) {
+                return "features";
+            }
+            if (progress != null) {
+                if (progress >= 48) {
+                    return "sfm";
+                }
+                if (progress >= 38) {
+                    return "match";
+                }
+            }
+            return "features";
+        }
+        if (progress != null) {
+            if (progress >= 96) {
+                return "publish";
+            }
+            if (progress >= 60) {
+                return "train";
+            }
+            if (progress >= 48) {
+                return "sfm";
+            }
+            if (progress >= 38) {
+                return "match";
+            }
+            if (progress >= 26) {
+                return "features";
+            }
+            if (progress >= 8) {
+                return "frames";
+            }
+        }
+        return "analyze";
+    }
+
+    private static void fillElapsed(SplatJobStatusVo vo, BizSplatJob job) {
+        Date start = job.getStartTime() != null ? job.getStartTime() : job.getCreateTime();
+        if (start == null) {
+            return;
+        }
+        Date end = job.getFinishTime();
+        if (end == null && (STATUS_RUNNING.equals(vo.getStatus()) || STATUS_PENDING.equals(vo.getStatus()))) {
+            end = new Date();
+        }
+        if (end == null) {
+            end = job.getUpdateTime() != null ? job.getUpdateTime() : new Date();
+        }
+        long ms = Math.max(0L, end.getTime() - start.getTime());
+        vo.setElapsedMs(ms);
+    }
+
+    private void fillPlyStats(SplatJobStatusVo vo, BizSplatJob job) {
+        File ply = resolvePlyFile(job.getPhotoId());
+        if (ply == null || !ply.isFile()) {
+            File fallback = new File(job.getJobDir(), "point_cloud.ply");
+            if (fallback.isFile()) {
+                ply = fallback;
+            }
+        }
+        if (ply == null || !ply.isFile()) {
+            return;
+        }
+        if (vo.getPlySizeBytes() == null) {
+            vo.setPlySizeBytes(ply.length());
+        }
+        if (vo.getSplatCount() == null) {
+            Long n = readPlyVertexCount(ply);
+            if (n != null) {
+                vo.setSplatCount(n);
+            }
+        }
+    }
+
+    private static Long readPlyVertexCount(File ply) {
+        try {
+            byte[] head = new byte[4096];
+            try (java.io.FileInputStream in = new java.io.FileInputStream(ply)) {
+                int n = in.read(head);
+                if (n <= 0) {
+                    return null;
+                }
+                String text = new String(head, 0, n, StandardCharsets.US_ASCII);
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("element\\s+vertex\\s+(\\d+)", java.util.regex.Pattern.CASE_INSENSITIVE)
+                        .matcher(text);
+                if (m.find()) {
+                    return Long.parseLong(m.group(1));
+                }
+            }
+        } catch (Exception ignore) {
+            /* ignore */
+        }
+        return null;
+    }
+
+    private static Integer estimateProgressByStep(String status, String step) {
+        if (STATUS_READY.equals(status)) {
+            return 100;
+        }
+        if (STATUS_FAILED.equals(status) || STATUS_CANCELLED.equals(status)) {
+            return null;
+        }
+        if (STATUS_PENDING.equals(status) || step == null) {
+            return 2;
+        }
+        switch (step) {
+            case "init":
+                return 3;
+            case "gpu_adapt":
+                return 5;
+            case "extract_frames":
+                return 10;
+            case "frames_ready":
+                return 18;
+            case "pano_expand":
+                return 22;
+            case "pano_ready":
+                return 25;
+            case "colmap":
+                return 35;
+            case "bridge_frames":
+                return 40;
+            case "colmap_retry":
+                return 45;
+            case "colmap_ready":
+                return 55;
+            case "gps_scale":
+                return 58;
+            case "brush_train":
+                return 70;
+            case "brush_retry":
+                return 75;
+            case "done":
+                return 100;
+            default:
+                return STATUS_RUNNING.equals(status) ? 15 : 2;
         }
     }
 
@@ -640,6 +1349,7 @@ public class SplatJobServiceImpl implements ISplatJobService {
         vo.setUpdateTime(job.getUpdateTime());
         vo.setStartTime(job.getStartTime());
         vo.setFinishTime(job.getFinishTime());
+        fillStatusExtras(vo, job);
         File ply = resolvePlyFile(job.getPhotoId());
         vo.setPlyReady(ply != null && ply.isFile());
         BizPhoto albumPly = findAlbumSplatPhoto(job.getPhotoId());
@@ -647,13 +1357,13 @@ public class SplatJobServiceImpl implements ISplatJobService {
             vo.setResultPhotoId(albumPly.getPhotoId());
         }
         if (STATUS_NONE.equals(job.getStatus()) || job.getStatus() == null) {
-            vo.setHint("选择绕物体慢走的短视频，1050 Ti 会较慢");
+            vo.setHint("可勾选同相册其它视频作补拍；1050 Ti 建议先用「快速」");
         } else if (STATUS_RUNNING.equals(job.getStatus())) {
             vo.setHint("本机 GPU 重建中，可关闭页面稍后回来查看");
         } else if (STATUS_READY.equals(job.getStatus())) {
             vo.setHint(albumPly != null ? "已写入相册，可打开 3D 查看" : "可打开 3D 查看");
         } else if (STATUS_FAILED.equals(job.getStatus())) {
-            vo.setHint("可降低帧数/分辨率后重试，或换更稳的短视频");
+            vo.setHint("可改「快速」档、勾选补拍，或左右扫着拍增加重叠后再试");
         }
         return vo;
     }
@@ -895,7 +1605,12 @@ public class SplatJobServiceImpl implements ISplatJobService {
         File[] children = jobDir.listFiles();
         if (children != null) {
             for (File c : children) {
-                if ("point_cloud.ply".equalsIgnoreCase(c.getName())) {
+                String name = c.getName();
+                // 保留产物与日志，供前端回看进度/日志
+                if ("point_cloud.ply".equalsIgnoreCase(name)
+                        || "status.json".equalsIgnoreCase(name)
+                        || "job.log".equalsIgnoreCase(name)
+                        || "cover.jpg".equalsIgnoreCase(name)) {
                     continue;
                 }
                 deleteRecursive(c);

@@ -117,13 +117,55 @@ export function getSplatStatus(photoId) {
   })
 }
 
-/** 启动本机 3D 重建（后台慢任务） */
-export function startSplatJob(photoId) {
+/** 启动本机 3D 重建（后台慢任务） quality / inputType / extraPhotoIds(补拍视频 id 列表) */
+export function startSplatJob(photoId, { quality = 'balanced', inputType = 'auto', extraPhotoIds = [] } = {}) {
+  const params = { quality, inputType }
+  if (Array.isArray(extraPhotoIds) && extraPhotoIds.length) {
+    params.extraPhotoIds = extraPhotoIds
+  }
   return request({
     url: '/album/photo/splat/' + photoId + '/start',
     method: 'post',
+    params,
+    // 无 body 时防重复提交会把同 URL 的 POST 误判为重复；带时间戳避免误杀
+    data: { _ts: Date.now() },
+    // axios 0.28：paramsSerializer 必须是 { serialize } 对象，传函数会抛 options must be an object
+    paramsSerializer: {
+      serialize(p) {
+        const usp = new URLSearchParams()
+        Object.keys(p || {}).forEach((k) => {
+          const v = p[k]
+          if (Array.isArray(v)) {
+            v.forEach((item) => {
+              if (item != null && item !== '') usp.append(k, item)
+            })
+          } else if (v != null && v !== '') {
+            usp.append(k, v)
+          }
+        })
+        return usp.toString()
+      }
+    },
+    headers: { repeatSubmit: false },
     timeout: 60000,
     showActionLoading: false
+  })
+}
+
+/** 导入外部 PLY（如 OOOSplat final.ply）到相册 */
+export function importSplatPly(albumId, file, sourcePhotoId) {
+  const form = new FormData()
+  form.append('albumId', albumId)
+  form.append('file', file)
+  if (sourcePhotoId != null && sourcePhotoId !== '') {
+    form.append('sourcePhotoId', sourcePhotoId)
+  }
+  return request({
+    url: '/album/photo/splat/import',
+    method: 'post',
+    data: form,
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 600000
   })
 }
 
@@ -132,6 +174,8 @@ export function cancelSplatJob(photoId) {
   return request({
     url: '/album/photo/splat/' + photoId + '/cancel',
     method: 'post',
+    data: { _ts: Date.now() },
+    headers: { repeatSubmit: false },
     timeout: 60000,
     showActionLoading: false
   })
@@ -142,7 +186,9 @@ export function deleteSplatJob(photoId) {
   return request({
     url: '/album/photo/splat/' + photoId,
     method: 'delete',
-    timeout: 60000
+    headers: { repeatSubmit: false },
+    timeout: 60000,
+    showActionLoading: false
   })
 }
 

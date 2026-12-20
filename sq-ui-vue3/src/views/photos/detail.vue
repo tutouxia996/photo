@@ -125,6 +125,24 @@
           <el-icon><Brush /></el-icon>
           <span>AI 出图</span>
         </button>
+        <button
+          v-if="canEditAlbum"
+          type="button"
+          class="tool-btn"
+          title="导入外部 3D 高斯 PLY（如 OOOSplat）"
+          :disabled="splatImporting"
+          @click="triggerSplatPlyImport"
+        >
+          <el-icon><Upload /></el-icon>
+          <span>导入3D</span>
+        </button>
+        <input
+          ref="splatPlyInputRef"
+          type="file"
+          accept=".ply,application/octet-stream"
+          class="hidden-input"
+          @change="onSplatPlySelected"
+        />
         <el-dropdown trigger="click" @command="handleOriginFilter">
           <button type="button" class="tool-btn">
             <el-icon><Picture /></el-icon>
@@ -1067,7 +1085,7 @@
     <el-dialog
       v-model="splatOpen"
       title="本机 3D 重建"
-      width="860px"
+      width="920px"
       top="6vh"
       append-to-body
       destroy-on-close
@@ -1086,15 +1104,130 @@
             <span class="label">步骤</span>
             <span class="value">{{ splatStatus.step }}</span>
           </div>
+          <div v-if="splatMetaLine" class="splat-job-status">
+            <span class="label">详情</span>
+            <span class="value">{{ splatMetaLine }}</span>
+          </div>
           <div class="splat-job-msg">{{ splatStatus?.message || splatStatus?.hint || '—' }}</div>
-          <div class="splat-job-tip">重建成功后会自动写入当前相册（带「3D」标记）。1050 Ti 会较慢，可关弹窗稍后查看。</div>
+
+          <div v-if="splatShowStats" class="splat-stats-bar">
+            <div v-for="item in splatStatItems" :key="item.label" class="splat-stat-cell">
+              <div class="splat-stat-label">{{ item.label }}</div>
+              <div class="splat-stat-value">{{ item.value }}</div>
+            </div>
+          </div>
+
+          <div v-if="splatShowProgress" class="splat-live-panel">
+            <div class="splat-live-head">
+              <div class="splat-live-title">
+                <span>实时进程</span>
+                <span class="splat-live-sub">{{ splatPhaseHeadline }}</span>
+              </div>
+              <div class="splat-live-pct">{{ splatProgressPct.toFixed(1) }}%</div>
+            </div>
+            <div class="splat-live-summary">
+              <div class="splat-live-summary-item">
+                <span class="k">当前阶段</span>
+                <span class="v">{{ splatStatus?.phaseLabel || '—' }}</span>
+              </div>
+              <div class="splat-live-summary-item">
+                <span class="k">总耗时</span>
+                <span class="v">{{ splatElapsedText }}</span>
+              </div>
+            </div>
+            <ol class="splat-phase-list">
+              <li
+                v-for="(ph, idx) in splatPhases"
+                :key="ph.id || idx"
+                class="splat-phase-item"
+                :class="'is-' + (ph.state || 'pending')"
+              >
+                <span class="splat-phase-dot" />
+                <span class="splat-phase-label">{{ ph.label }}</span>
+              </li>
+            </ol>
+          </div>
+
+          <div v-if="splatLogEntries.length" class="splat-job-log">
+            <div class="splat-log-head">
+              <span>任务日志</span>
+              <span class="splat-log-meta">最近 {{ splatLogEntries.length }} / {{ splatLogCap }} 条</span>
+            </div>
+            <div
+              ref="splatLogPreRef"
+              class="splat-log-body"
+              @scroll.passive="onSplatLogScroll"
+            >
+              <div
+                v-for="(line, idx) in splatLogEntries"
+                :key="idx"
+                class="splat-log-line"
+              >
+                <span v-if="line.time" class="splat-log-time">{{ line.time }}</span>
+                <span class="splat-log-tag" :data-tag="line.tag">[{{ line.tag }}]</span>
+                <span class="splat-log-msg">{{ line.message }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="canEditAlbum && splatCanRebuild && splatStatus?.status !== 'running' && splatStatus?.status !== 'pending'"
+            class="splat-job-opts"
+          >
+            <div class="splat-opt-row">
+              <span class="label">质量</span>
+              <el-radio-group v-model="splatQuality" size="small">
+                <el-radio-button value="fast">快速</el-radio-button>
+                <el-radio-button value="balanced">均衡</el-radio-button>
+                <el-radio-button value="fine">精细</el-radio-button>
+              </el-radio-group>
+            </div>
+            <div class="splat-opt-row">
+              <span class="label">素材</span>
+              <el-radio-group v-model="splatInputType" size="small">
+                <el-radio-button value="auto">自动</el-radio-button>
+                <el-radio-button value="perspective">普通</el-radio-button>
+                <el-radio-button value="pano">全景</el-radio-button>
+              </el-radio-group>
+            </div>
+            <div v-if="splatExtraVideoOptions.length" class="splat-opt-row splat-opt-extra">
+              <span class="label">补拍</span>
+              <el-select
+                v-model="splatExtraPhotoIds"
+                multiple
+                collapse-tags
+                collapse-tags-tooltip
+                clearable
+                filterable
+                size="small"
+                placeholder="可选：同相册其它视频一并重建"
+                style="flex: 1; min-width: 200px"
+              >
+                <el-option
+                  v-for="opt in splatExtraVideoOptions"
+                  :key="opt.photoId"
+                  :label="opt.label"
+                  :value="opt.photoId"
+                />
+              </el-select>
+            </div>
+          </div>
+
+          <div class="splat-job-tip">
+            重建成功后写入相册（「3D」标记）。1050 Ti 建议先用「快速」。可勾选「补拍」把多段前进视频合成同一场景；全景约 2:1 会展开六面；也可用 OOOSplat 导出后「导入 PLY」。GPS 定尺需至少两段带坐标且直线间距≥约 8m 的视频（单点 GPS 无法定尺度）。
+          </div>
         </div>
         <div v-if="splatStatus?.plyReady" class="splat-job-viewer">
-          <SplatPlyViewer :photo-id="splatPhoto.photoId" />
+          <SplatPlyViewer :photo-id="splatStatus?.resultPhotoId || splatPhoto.photoId" />
         </div>
       </div>
       <template #footer>
         <el-button @click="splatOpen = false">关闭</el-button>
+        <el-button
+          v-if="canEditAlbum"
+          :loading="splatImporting"
+          @click="triggerSplatPlyImport"
+        >导入 PLY</el-button>
         <el-button
           v-if="splatStatus?.status === 'running' || splatStatus?.status === 'pending'"
           @click="onCancelSplat"
@@ -1106,7 +1239,7 @@
           @click="onDeleteSplat"
         >删除产物</el-button>
         <el-button
-          v-if="canEditAlbum && splatStatus?.status !== 'running' && splatStatus?.status !== 'pending'"
+          v-if="canEditAlbum && splatCanRebuild && splatStatus?.status !== 'running' && splatStatus?.status !== 'pending'"
           type="primary"
           :loading="splatStarting"
           @click="onStartSplat"
@@ -1117,10 +1250,10 @@
 </template>
 
 <script setup name="PhotosAlbumDetail">
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { isExternal } from '@/utils/validate'
 import { getAlbum, updateAlbum, listAlbum, addAlbum } from '@/api/photos/album'
-import { listPhoto, uploadPhoto, delPhoto, updatePhoto, listDrawPresets, drawPhoto, drawPhotoBatch, getVideoProxyStatus, ensureVideoProxy, getSplatStatus, startSplatJob, cancelSplatJob, deleteSplatJob } from '@/api/photos/photo'
+import { listPhoto, uploadPhoto, delPhoto, updatePhoto, listDrawPresets, drawPhoto, drawPhotoBatch, getVideoProxyStatus, ensureVideoProxy, getSplatStatus, startSplatJob, cancelSplatJob, deleteSplatJob, importSplatPly } from '@/api/photos/photo'
 import { videoPlaySrc } from '@/utils/videoProxy'
 import { photoMediumSrc, photoOriginalSrc } from '@/utils/photoMedia'
 import usePhotoScoreStore from '@/store/modules/photoScore'
@@ -1618,7 +1751,24 @@ const splatOpen = ref(false)
 const splatPhoto = ref(null)
 const splatStatus = ref(null)
 const splatStarting = ref(false)
+const splatImporting = ref(false)
+const splatQuality = ref('balanced')
+const splatInputType = ref('auto')
+const splatExtraPhotoIds = ref([])
+const splatPlyInputRef = ref(null)
+const splatLogPreRef = ref(null)
 let splatPollTimer = null
+let splatLogPinnedBottom = true
+
+const splatExtraVideoOptions = computed(() => {
+  const primaryId = splatPhoto.value?.photoId
+  return (photoList.value || [])
+    .filter((p) => p && Number(p.fileType) === 2 && p.photoId !== primaryId)
+    .map((p) => ({
+      photoId: p.photoId,
+      label: p.fileName || `#${p.photoId}`
+    }))
+})
 
 const splatStatusText = computed(() => {
   const s = splatStatus.value?.status
@@ -1633,11 +1783,213 @@ const splatStatusText = computed(() => {
   return map[s] || (s || '未知')
 })
 
+/** 源视频，或带 sourcePhotoId 的 3D 条目，都可重新重建 */
+const splatCanRebuild = computed(() => {
+  const p = splatPhoto.value
+  if (!p) return false
+  const ft = Number(p.fileType)
+  if (ft === 2) return true
+  return ft === 3 && !!p.sourcePhotoId
+})
+
+const splatRebuildSourceId = computed(() => {
+  const p = splatPhoto.value
+  if (!p) return null
+  const ft = Number(p.fileType)
+  if (ft === 2) return p.photoId
+  if (ft === 3 && p.sourcePhotoId) return p.sourcePhotoId
+  return null
+})
+
+/** 3D 对话框 z-index=4300；确认框/Toast 必须更高，否则像「点了没反应」 */
+const SPLAT_POPUP_Z = 5600
+
+function confirmAboveSplat(content, options = {}) {
+  return ElMessageBox.confirm(content, '系统提示', {
+    type: 'warning',
+    confirmButtonText: '确定',
+    cancelButtonText: '取消',
+    customClass: 'above-splat-msgbox',
+    appendTo: document.body,
+    zIndex: SPLAT_POPUP_Z,
+    ...options
+  })
+}
+
+function splatMsg(type, content) {
+  ElMessage({
+    type: type || 'info',
+    message: content,
+    zIndex: SPLAT_POPUP_Z,
+    appendTo: document.body,
+    duration: 3500
+  })
+}
+
+const splatMetaLine = computed(() => {
+  const st = splatStatus.value
+  if (!st) return ''
+  const parts = []
+  const qMap = { fast: '快速', balanced: '均衡', fine: '精细' }
+  if (st.quality) parts.push(qMap[st.quality] || st.quality)
+  if (st.videoCount != null && st.videoCount > 0) parts.push(`${st.videoCount} 段视频`)
+  if (st.frameCount != null) parts.push(`${st.frameCount} 帧`)
+  if (st.registeredImages != null) parts.push(`注册 ${st.registeredImages}`)
+  if (st.metricScaled) {
+    const s = st.metricScale != null ? Number(st.metricScale) : null
+    parts.push(s != null && Number.isFinite(s) ? `GPS定尺 ×${s.toFixed(2)}` : 'GPS定尺')
+  }
+  return parts.join(' · ')
+})
+
+const SPLAT_PHASE_FALLBACK = [
+  { id: 'analyze', label: '素材分析' },
+  { id: 'frames', label: '画面准备' },
+  { id: 'features', label: '特征提取' },
+  { id: 'match', label: '图像匹配' },
+  { id: 'sfm', label: '相机重建' },
+  { id: 'train', label: 'Splat 训练' },
+  { id: 'publish', label: '结果发布' }
+]
+
+const splatShowProgress = computed(() => {
+  const st = splatStatus.value?.status
+  return st === 'running' || st === 'pending'
+})
+
+const splatProgressPct = computed(() => {
+  const st = splatStatus.value
+  if (!st) return 0
+  if (st.status === 'ready') return 100
+  const p = Number(st.progress)
+  if (Number.isFinite(p)) return Math.max(0, Math.min(100, p))
+  if (st.status === 'pending') return 2
+  if (st.status === 'running') return 8
+  return 0
+})
+
+const splatPhaseHeadline = computed(() => {
+  const st = splatStatus.value?.status
+  if (st === 'ready') return '已完成'
+  if (st === 'failed') return '失败'
+  if (st === 'cancelled') return '已取消'
+  if (st === 'pending') return '排队中'
+  return splatStatus.value?.phaseLabel || '重建中'
+})
+
+const splatPhases = computed(() => {
+  const list = splatStatus.value?.phases
+  if (Array.isArray(list) && list.length) return list
+  const st = splatStatus.value?.status
+  return SPLAT_PHASE_FALLBACK.map((p) => ({
+    ...p,
+    state: st === 'ready' ? 'done' : 'pending'
+  }))
+})
+
+const splatElapsedText = computed(() => {
+  const ms = Number(splatStatus.value?.elapsedMs)
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const sec = Math.floor(ms / 1000)
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  if (m <= 0) return `${s} 秒`
+  return `${m} 分 ${s} 秒`
+})
+
+const splatShowStats = computed(() => {
+  const st = splatStatus.value
+  if (!st) return false
+  return !!(st.splatCount || st.plySizeBytes || st.registeredImages || st.points3d || st.quality || st.phaseLabel)
+})
+
+const splatStatItems = computed(() => {
+  const st = splatStatus.value || {}
+  const qMap = { fast: '快速', balanced: '均衡', fine: '精细' }
+  const items = []
+  if (st.splatCount != null) {
+    items.push({ label: 'Splat 数量', value: Number(st.splatCount).toLocaleString('en-US') })
+  }
+  if (st.plySizeBytes != null) {
+    const mb = Number(st.plySizeBytes) / (1024 * 1024)
+    items.push({ label: 'PLY 大小', value: `${mb.toFixed(1)} MB` })
+  }
+  if (st.registeredImages != null) {
+    const total = st.frameCount != null ? st.frameCount : st.registeredImages
+    items.push({ label: '注册图像', value: `${st.registeredImages} / ${total}` })
+  }
+  if (st.points3d != null) {
+    items.push({ label: '三维点', value: Number(st.points3d).toLocaleString('en-US') })
+  }
+  if (st.elapsedMs != null) {
+    items.push({ label: '耗时', value: splatElapsedText.value })
+  }
+  if (st.quality) {
+    items.push({ label: '档位', value: qMap[st.quality] || st.quality })
+  }
+  if (st.phaseLabel) {
+    items.push({ label: '当前阶段', value: st.phaseLabel })
+  }
+  return items
+})
+
+const splatLogCap = computed(() => Math.max(500, Number(splatStatus.value?.logTotal) || 500))
+
+const splatLogEntries = computed(() => {
+  const logs = splatStatus.value?.logs
+  if (Array.isArray(logs) && logs.length) {
+    return logs.map((l) => ({
+      time: l.time || '',
+      tag: l.tag || 'SYSTEM',
+      message: l.message || ''
+    }))
+  }
+  const raw = splatStatus.value?.logTail
+  if (!raw) return []
+  return String(raw)
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((line) => {
+      let time = ''
+      let rest = line
+      const m = rest.match(/^\[(\d{2}:\d{2}:\d{2})\]\s*(.*)$/)
+      if (m) {
+        time = m[1]
+        rest = m[2]
+      }
+      let tag = 'SYSTEM'
+      const low = rest.toLowerCase()
+      if (low.includes('brush') || low.includes('train')) tag = 'BRUSH'
+      else if (low.includes('colmap') || low.includes('matcher') || low.includes('mapper')) tag = 'COLMAP'
+      else if (low.includes('ffmpeg') || low.includes('抽帧') || low.includes('frame')) tag = 'FFMPEG'
+      else if (low.includes('gps')) tag = 'GPS'
+      else if (low.includes('[warn]') || low.includes('fail') || low.includes('失败')) tag = 'WARN'
+      return { time, tag, message: rest }
+    })
+})
+
+const splatLogText = computed(() => splatLogEntries.value.map((l) => l.message).join('\n'))
+
 function stopSplatPoll() {
   if (splatPollTimer) {
-    clearInterval(splatPollTimer)
+    clearTimeout(splatPollTimer)
     splatPollTimer = null
   }
+}
+
+function scrollSplatLogToBottom(force = false) {
+  const el = splatLogPreRef.value
+  if (!el) return
+  if (!force && !splatLogPinnedBottom) return
+  requestAnimationFrame(() => {
+    el.scrollTop = el.scrollHeight
+  })
+}
+
+function onSplatLogScroll() {
+  const el = splatLogPreRef.value
+  if (!el) return
+  splatLogPinnedBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40
 }
 
 async function refreshSplatStatus() {
@@ -1645,6 +1997,7 @@ async function refreshSplatStatus() {
   if (!photo?.photoId) return
   try {
     const prev = splatStatus.value?.status
+    const prevLogLen = splatLogText.value.length
     const res = await getSplatStatus(photo.photoId)
     splatStatus.value = res?.data || res || null
     const st = splatStatus.value?.status
@@ -1654,6 +2007,9 @@ async function refreshSplatStatus() {
     // 重建完成并写入相册后刷新网格，让 3D 条目出现
     if (st === 'ready' && prev && prev !== 'ready' && splatStatus.value?.resultPhotoId) {
       loadPhotos(true)
+    }
+    if (splatLogText.value.length !== prevLogLen || st === 'running' || st === 'pending') {
+      scrollSplatLogToBottom()
     }
   } catch (e) {
     splatStatus.value = {
@@ -1666,19 +2022,31 @@ async function refreshSplatStatus() {
 
 function startSplatPoll() {
   stopSplatPoll()
-  splatPollTimer = setInterval(() => {
-    refreshSplatStatus()
-  }, 5000)
+  // 运行中加快轮询，接近 OOOSplat 实时日志体验
+  const tick = () => {
+    const st = splatStatus.value?.status
+    const ms = st === 'running' || st === 'pending' ? 1500 : 5000
+    refreshSplatStatus().finally(() => {
+      if (!splatOpen.value) return
+      const cur = splatStatus.value?.status
+      if (cur === 'running' || cur === 'pending') {
+        splatPollTimer = setTimeout(tick, ms)
+      }
+    })
+  }
+  splatPollTimer = setTimeout(tick, 800)
 }
 
 async function openSplatDialog(item) {
-  if (!item || (item.fileType !== 2 && item.fileType !== 3)) {
+  const ft = Number(item?.fileType)
+  if (!item || (ft !== 2 && ft !== 3)) {
     proxy.$modal.msgWarning('请选择视频或 3D 模型')
     return
   }
   splatPhoto.value = item
   splatOpen.value = true
   splatStatus.value = null
+  splatExtraPhotoIds.value = []
   await refreshSplatStatus()
   const st = splatStatus.value?.status
   if (st === 'running' || st === 'pending') {
@@ -1691,6 +2059,8 @@ function onSplatDialogClosed() {
   splatPhoto.value = null
   splatStatus.value = null
   splatStarting.value = false
+  splatImporting.value = false
+  splatExtraPhotoIds.value = []
 }
 
 function onItemCtxSplat() {
@@ -1700,31 +2070,99 @@ function onItemCtxSplat() {
   openSplatDialog(item)
 }
 
+function triggerSplatPlyImport() {
+  splatPlyInputRef.value?.click?.()
+}
+
+async function onSplatPlySelected(e) {
+  const file = e?.target?.files?.[0]
+  if (e?.target) e.target.value = ''
+  if (!file) return
+  const aid = Number(album.value?.albumId || route.params.albumId)
+  if (!aid) {
+    proxy.$modal.msgError('无法确定相册')
+    return
+  }
+  splatImporting.value = true
+  try {
+    const sourceId = splatPhoto.value?.fileType === 2
+      ? splatPhoto.value.photoId
+      : (splatPhoto.value?.sourcePhotoId || null)
+    const res = await importSplatPly(aid, file, sourceId)
+    const data = res?.data || res
+    proxy.$modal.msgSuccess('已导入 3D 模型')
+    await loadPhotos(true)
+    if (data?.photoId) {
+      splatPhoto.value = { ...data, fileType: 3 }
+      splatOpen.value = true
+      await refreshSplatStatus()
+    }
+  } catch (err) {
+    proxy.$modal.msgError(err?.message || '导入失败')
+  } finally {
+    splatImporting.value = false
+  }
+}
+
 async function onStartSplat() {
-  const photo = splatPhoto.value
-  if (!photo?.photoId) return
+  const sourceId = splatRebuildSourceId.value
+  if (!sourceId) {
+    splatMsg('warning', '请选择源视频进行重建（或打开带源视频的 3D 条目）')
+    return
+  }
+  if (splatStarting.value) return
   if (splatStatus.value?.plyReady) {
     try {
-      await ElMessageBox.confirm('将重新本机重建并覆盖现有 3D 产物，是否继续？', '系统提示', {
-        type: 'warning',
-        confirmButtonText: '重新重建',
-        cancelButtonText: '取消'
+      await confirmAboveSplat('将重新本机重建并覆盖现有 3D 产物，是否继续？', {
+        confirmButtonText: '重新重建'
       })
     } catch (_) {
       return
     }
   }
   splatStarting.value = true
+  const prevStatus = splatStatus.value
+  // 仅改文案，不改 status，避免选项区被立刻卸掉；失败时错误写在对话框内
+  splatStatus.value = {
+    ...(prevStatus || {}),
+    message: '正在启动本机重建…'
+  }
   try {
-    const res = await startSplatJob(photo.photoId)
-    splatStatus.value = res?.data || res || null
-    proxy.$modal.msgSuccess('已开始本机重建')
-    const st = splatStatus.value?.status
-    if (st === 'running' || st === 'pending') {
-      startSplatPoll()
+    const res = await startSplatJob(sourceId, {
+      quality: splatQuality.value || 'balanced',
+      inputType: splatInputType.value || 'auto',
+      extraPhotoIds: splatExtraPhotoIds.value || []
+    })
+    const data = res?.data !== undefined ? res.data : res
+    splatStatus.value = data || prevStatus
+    const st = data?.status
+    if (st === 'failed') {
+      const msg = data?.message || '启动失败'
+      splatStatus.value = { ...(data || {}), message: msg }
+      splatMsg('error', msg)
+      return
     }
+    if (st === 'running' || st === 'pending') {
+      const extraN = (splatExtraPhotoIds.value || []).length
+      splatMsg('success', extraN ? `已开始本机重建（含 ${extraN} 段补拍）` : '已开始本机重建')
+      startSplatPoll()
+      return
+    }
+    const warn = data?.message || `启动结果：${st || '未知'}`
+    splatStatus.value = { ...(data || prevStatus || {}), message: warn }
+    splatMsg('warning', warn)
   } catch (e) {
-    proxy.$modal.msgError(e?.message || '启动失败')
+    const msg = (e && e.message) || (typeof e === 'string' ? e : '') || '启动失败'
+    try {
+      await refreshSplatStatus()
+    } catch (_) { /* ignore */ }
+    splatStatus.value = {
+      ...(splatStatus.value || prevStatus || {}),
+      status: 'failed',
+      message: msg
+    }
+    splatMsg('error', msg)
+    console.error('[splat] start failed', e)
   } finally {
     splatStarting.value = false
   }
@@ -1737,9 +2175,9 @@ async function onCancelSplat() {
     const res = await cancelSplatJob(photo.photoId)
     splatStatus.value = res?.data || res || null
     stopSplatPoll()
-    proxy.$modal.msgSuccess('已请求取消')
+    splatMsg('success', '已请求取消')
   } catch (e) {
-    proxy.$modal.msgError(e?.message || '取消失败')
+    splatMsg('error', e?.message || '取消失败')
   }
 }
 
@@ -1747,10 +2185,8 @@ async function onDeleteSplat() {
   const photo = splatPhoto.value
   if (!photo?.photoId) return
   try {
-    await ElMessageBox.confirm('确认删除本机 3D 产物、相册中的 3D 条目与任务记录吗？', '系统提示', {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消'
+    await confirmAboveSplat('确认删除本机 3D 产物、相册中的 3D 条目与任务记录吗？', {
+      confirmButtonText: '删除'
     })
   } catch (_) {
     return
@@ -1759,9 +2195,9 @@ async function onDeleteSplat() {
     await deleteSplatJob(photo.photoId)
     await refreshSplatStatus()
     loadPhotos(true)
-    proxy.$modal.msgSuccess('已删除')
+    splatMsg('success', '已删除')
   } catch (e) {
-    proxy.$modal.msgError(e?.message || '删除失败')
+    splatMsg('error', e?.message || '删除失败')
   }
 }
 
@@ -4361,6 +4797,11 @@ body > .el-overlay:has(.above-media-msgbox) {
   z-index: 4300 !important;
 }
 
+/* 3D 重建对话框（4300）之上的确认框 */
+body > .el-overlay:has(.above-splat-msgbox) {
+  z-index: 5600 !important;
+}
+
 body > .el-overlay.above-media-draw-overlay,
 body > .el-overlay:has(.above-media-draw-dialog) {
   z-index: 5100 !important;
@@ -4885,10 +5326,287 @@ body > .el-overlay:has(.above-media-draw-dialog) {
   line-height: 1.45;
 }
 
+.splat-job-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 10px 0 4px;
+}
+
+.splat-opt-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.splat-opt-row .label {
+  width: 36px;
+  flex-shrink: 0;
+  font-size: 13px;
+  color: #909399;
+}
+
+.splat-opt-extra .label {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+
 .splat-job-viewer {
   height: min(58vh, 560px);
   border-radius: 8px;
   overflow: hidden;
   background: #111;
+}
+
+.splat-stats-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 0;
+  margin-top: 6px;
+  border: 1px solid #ebeef5;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #fafbfc;
+}
+
+.splat-stat-cell {
+  padding: 10px 12px;
+  border-right: 1px solid #ebeef5;
+  border-bottom: 1px solid #ebeef5;
+  min-width: 0;
+}
+
+.splat-stat-cell:last-child {
+  border-right: none;
+}
+
+.splat-stat-label {
+  font-size: 12px;
+  color: #909399;
+  margin-bottom: 4px;
+}
+
+.splat-stat-value {
+  font-size: 15px;
+  font-weight: 700;
+  color: #303133;
+  line-height: 1.2;
+  word-break: break-all;
+}
+
+.splat-live-panel {
+  margin-top: 10px;
+  border: 1px solid #e4e7ed;
+  border-radius: 10px;
+  padding: 14px 16px 10px;
+  background: #fff;
+}
+
+.splat-live-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.splat-live-title {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #303133;
+}
+
+.splat-live-sub {
+  font-size: 12px;
+  font-weight: 500;
+  color: #909399;
+}
+
+.splat-live-pct {
+  font-size: 22px;
+  font-weight: 700;
+  color: #303133;
+  line-height: 1;
+}
+
+.splat-live-summary {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 12px 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f5f7fa;
+}
+
+.splat-live-summary-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.splat-live-summary-item .k {
+  font-size: 12px;
+  color: #909399;
+}
+
+.splat-live-summary-item .v {
+  font-size: 14px;
+  font-weight: 600;
+  color: #303133;
+}
+
+.splat-phase-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 4px 6px;
+}
+
+.splat-phase-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 28px;
+  padding: 2px 0 2px 2px;
+  font-size: 13px;
+  color: #a8abb2;
+}
+
+.splat-phase-item:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 7px;
+  top: 18px;
+  bottom: -6px;
+  width: 2px;
+  background: #e4e7ed;
+}
+
+.splat-phase-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid #dcdfe6;
+  background: #fff;
+  flex-shrink: 0;
+  z-index: 1;
+}
+
+.splat-phase-item.is-done {
+  color: #303133;
+}
+
+.splat-phase-item.is-done .splat-phase-dot {
+  border-color: #67c23a;
+  background: #67c23a;
+}
+
+.splat-phase-item.is-done:not(:last-child)::before {
+  background: #67c23a;
+}
+
+.splat-phase-item.is-active {
+  color: #303133;
+  font-weight: 600;
+}
+
+.splat-phase-item.is-active .splat-phase-dot {
+  border-color: #409eff;
+  background: #409eff;
+  box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.2);
+}
+
+.splat-phase-item.is-failed {
+  color: #f56c6c;
+  font-weight: 600;
+}
+
+.splat-phase-item.is-failed .splat-phase-dot {
+  border-color: #f56c6c;
+  background: #f56c6c;
+}
+
+.splat-job-log {
+  margin-top: 10px;
+  border: 1px solid #e4e7ed;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #0f1419;
+}
+
+.splat-log-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: #c0c4cc;
+  background: #1a1f26;
+  border-bottom: 1px solid #2a3038;
+}
+
+.splat-log-meta {
+  color: #6b7280;
+}
+
+.splat-log-body {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #d1d5db;
+}
+
+.splat-log-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 2px;
+  word-break: break-word;
+}
+
+.splat-log-time {
+  color: #9ca3af;
+  flex-shrink: 0;
+}
+
+.splat-log-tag {
+  flex-shrink: 0;
+  font-weight: 700;
+  color: #93c5fd;
+}
+
+.splat-log-tag[data-tag='BRUSH'] {
+  color: #86efac;
+}
+
+.splat-log-tag[data-tag='COLMAP'] {
+  color: #67e8f9;
+}
+
+.splat-log-tag[data-tag='FFMPEG'] {
+  color: #fcd34d;
+}
+
+.splat-log-tag[data-tag='GPS'] {
+  color: #c4b5fd;
+}
+
+.splat-log-tag[data-tag='WARN'] {
+  color: #fb7185;
+}
+
+.splat-log-msg {
+  color: #e5e7eb;
+  min-width: 0;
+  flex: 1;
 }
 </style>

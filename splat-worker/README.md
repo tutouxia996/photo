@@ -9,6 +9,16 @@
 
 `run_pipeline.ps1`（由 `album.splat.pipeline-script` 配置绝对路径）
 
+### 主要参数
+
+| 参数 | 说明 |
+|------|------|
+| `-Quality` | `fast` / `balanced` / `fine` |
+| `-InputType` | `auto` / `perspective` / `pano`（约 2:1 ERP 全景会展开六面） |
+| `-ExtraVideos` | 附加视频路径，用 `\|` 分隔（多段/补拍合并） |
+| `-BrushRetry` | Brush 失败后降点重试次数，默认 1 |
+| `-AutoAdapt` | `1/0`，按显卡自动填帧数/分辨率/splat 上限 |
+
 ## 手工调试
 
 ```bat
