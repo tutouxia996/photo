@@ -1,4 +1,5 @@
 # pnpm 11+: lifecycle scripts must be explicitly allowed
 allowBuilds:
+  core-js: true
   esbuild: true
   vue-demi: true

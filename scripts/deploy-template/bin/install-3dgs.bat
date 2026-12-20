@@ -1,31 +1,52 @@
 @echo off
 setlocal EnableExtensions
-chcp 65001 >nul
-cd /d "%~dp0"
+
+REM ============================================================
+REM  Pure ASCII only (GBK-safe on CN Windows).
+REM  Default install roots: E:\tools  E:\ffmpeg  E:\uploadPath\album
+REM  Override example:
+REM    install-3dgs.bat -ToolsRoot D:\tools -FfmpegRoot D:\ffmpeg -UploadRoot D:\uploadPath\album
+REM ============================================================
 
 echo.
-echo ========================================
-echo   本机 3D 高斯一键安装
-echo   默认安装到 E: （tools / ffmpeg / uploadPath）
-echo ========================================
+echo ===== install-3dgs.bat =====
+echo Default target: E:\tools / E:\ffmpeg / E:\uploadPath\album
 echo.
+
+cd /d "%~dp0"
+if errorlevel 1 (
+  echo [ERROR] Cannot enter bin folder
+  goto fail
+)
 
 where powershell >nul 2>&1
 if errorlevel 1 (
-  echo [错误] 未找到 PowerShell
-  pause
-  exit /b 1
+  echo [ERROR] PowerShell not found
+  goto fail
 )
 
-REM 默认 E:；若要改盘符可：install-3dgs.bat -ToolsRoot D:\tools -FfmpegRoot D:\ffmpeg -UploadRoot D:\uploadPath\album
+if not exist "%~dp0install-3dgs.ps1" (
+  echo [ERROR] Missing install-3dgs.ps1
+  goto fail
+)
+
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-3dgs.ps1" -NoPause %*
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.
 if not "%EXIT_CODE%"=="0" (
-  echo 安装失败，退出码: %EXIT_CODE%
+  echo [FAILED] Install exit code %EXIT_CODE%
+  echo If no E: drive, run with -ToolsRoot D:\tools -FfmpegRoot D:\ffmpeg -UploadRoot D:\uploadPath\album
 ) else (
-  echo 安装结束。请重启 start.bat 使配置生效。
+  echo [OK] Install finished. Restart start.bat to apply config.
 )
+goto end
+
+:fail
+set "EXIT_CODE=1"
+echo.
+echo ===== INSTALL FAILED =====
+
+:end
 echo.
 pause
 exit /b %EXIT_CODE%
