@@ -23,6 +23,16 @@ public class SplatJobStatusVo {
     private Integer videoCount;
     /** fast / balanced / fine */
     private String quality;
+    /** traditional（COLMAP+Brush）/ street（VGGT 长街景） */
+    private String reconstructMode;
+    /** 本机是否允许选长街景（显存/显卡检测） */
+    private Boolean streetAvailable;
+    /** 不可用时的原因（前端展示） */
+    private String streetUnavailableReason;
+    /** 检测到的 GPU 名称 */
+    private String gpuName;
+    /** 检测到的显存 MB */
+    private Integer gpuVramMb;
     /** 是否已用 GPS 基线把模型缩放到米制 */
     private Boolean metricScaled;
     /** 应用的尺度因子（COLMAP→米）；未定尺时为 null */
@@ -54,6 +64,12 @@ public class SplatJobStatusVo {
     private boolean plyReady;
     private boolean enabled;
     private String hint;
+    /** 源视频是否已关联 IMU 侧车 */
+    private Boolean imuReady;
+    /** 已关联 IMU 文件名摘要 */
+    private String imuFiles;
+    /** IMU 目录 */
+    private String imuDir;
 
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
     private Date updateTime;

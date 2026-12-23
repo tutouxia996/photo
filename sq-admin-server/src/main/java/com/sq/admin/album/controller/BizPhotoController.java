@@ -104,6 +104,9 @@ public class BizPhotoController extends BaseController {
     private com.sq.bus.service.ISplatJobService splatJobService;
 
     @Autowired
+    private com.sq.bus.service.IBizPhotoImuService photoImuService;
+
+    @Autowired
     private com.sq.bus.service.IBizScanPathService scanPathService;
 
     @Autowired
@@ -345,7 +348,8 @@ public class BizPhotoController extends BaseController {
     public AjaxResult splatStart(@PathVariable Long photoId,
                                  @RequestParam(value = "quality", required = false, defaultValue = "balanced") String quality,
                                  @RequestParam(value = "inputType", required = false, defaultValue = "auto") String inputType,
-                                 @RequestParam(value = "extraPhotoIds", required = false) java.util.List<Long> extraPhotoIds) {
+                                 @RequestParam(value = "extraPhotoIds", required = false) java.util.List<Long> extraPhotoIds,
+                                 @RequestParam(value = "reconstructMode", required = false, defaultValue = "traditional") String reconstructMode) {
         BizPhoto photo = photoService.getById(photoId);
         if (photo == null) {
             return error("媒体不存在");
@@ -362,7 +366,7 @@ public class BizPhotoController extends BaseController {
         if (deny != null) {
             return deny;
         }
-        return success(splatJobService.start(photoId, getUsername(), quality, inputType, extraPhotoIds));
+        return success(splatJobService.start(photoId, getUsername(), quality, inputType, extraPhotoIds, reconstructMode));
     }
 
     /** 导入外部 PLY（如 OOOSplat final.ply）到相册 */
@@ -382,6 +386,46 @@ public class BizPhotoController extends BaseController {
             return error(e.getMessage());
         } catch (Exception e) {
             return error("导入失败: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 批量导入 IMU 侧车 CSV（OpenCamera Sensors：gyro/accel/timestamps）。
+     * 按文件名 stem 匹配相册视频，复制到视频同目录。
+     */
+    @PreAuthorize("@ss.hasAnyPermi('album:photo:edit,album:album:edit,album:photo:add')")
+    @Log(title = "导入视频IMU", businessType = BusinessType.INSERT)
+    @PostMapping("/imu/import")
+    public AjaxResult imuImport(@RequestParam("albumId") Long albumId,
+                                @RequestParam(value = "photoId", required = false) Long photoId,
+                                @RequestParam("files") MultipartFile[] files) {
+        AjaxResult deny = requireAlbumEditable(albumId);
+        if (deny != null) {
+            return deny;
+        }
+        try {
+            return success(photoImuService.importImuFiles(albumId, files, photoId, getUsername()));
+        } catch (com.sq.common.exception.ServiceException e) {
+            return error(e.getMessage());
+        } catch (Exception e) {
+            return error("IMU 导入失败: " + e.getMessage());
+        }
+    }
+
+    /** 扫描相册视频同目录，按命名约定回填 IMU 关联 */
+    @PreAuthorize("@ss.hasAnyPermi('album:photo:edit,album:album:edit')")
+    @PostMapping("/imu/discover")
+    public AjaxResult imuDiscover(@RequestParam("albumId") Long albumId) {
+        AjaxResult deny = requireAlbumEditable(albumId);
+        if (deny != null) {
+            return deny;
+        }
+        try {
+            return success(photoImuService.discoverImuInAlbum(albumId, getUsername()));
+        } catch (com.sq.common.exception.ServiceException e) {
+            return error(e.getMessage());
+        } catch (Exception e) {
+            return error("扫描失败: " + e.getMessage());
         }
     }
 

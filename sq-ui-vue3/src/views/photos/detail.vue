@@ -136,12 +136,42 @@
           <el-icon><Upload /></el-icon>
           <span>导入3D</span>
         </button>
+        <button
+          v-if="canEditAlbum"
+          type="button"
+          class="tool-btn"
+          title="批量导入 IMU（csv，按视频名匹配，放到视频同目录）"
+          :disabled="imuImporting"
+          @click="triggerImuImport"
+        >
+          <el-icon><Upload /></el-icon>
+          <span>导入IMU</span>
+        </button>
+        <button
+          v-if="canEditAlbum"
+          type="button"
+          class="tool-btn"
+          title="扫描视频同目录，自动关联已有 IMU csv"
+          :disabled="imuDiscovering"
+          @click="runImuDiscover"
+        >
+          <el-icon><Refresh /></el-icon>
+          <span>扫描IMU</span>
+        </button>
         <input
           ref="splatPlyInputRef"
           type="file"
           accept=".ply,application/octet-stream"
           class="hidden-input"
           @change="onSplatPlySelected"
+        />
+        <input
+          ref="imuInputRef"
+          type="file"
+          accept=".csv,text/csv"
+          multiple
+          class="hidden-input"
+          @change="onImuFilesSelected"
         />
         <el-dropdown trigger="click" @command="handleOriginFilter">
           <button type="button" class="tool-btn">
@@ -1108,6 +1138,10 @@
             <span class="label">详情</span>
             <span class="value">{{ splatMetaLine }}</span>
           </div>
+          <div class="splat-job-status">
+            <span class="label">IMU</span>
+            <span class="value">{{ splatStatus?.imuReady ? ('已关联' + (splatStatus?.imuFiles ? `（${splatStatus.imuFiles}）` : '')) : '未关联' }}</span>
+          </div>
           <div class="splat-job-msg">{{ splatStatus?.message || splatStatus?.hint || '—' }}</div>
 
           <div v-if="splatShowStats" class="splat-stats-bar">
@@ -1175,6 +1209,16 @@
             class="splat-job-opts"
           >
             <div class="splat-opt-row">
+              <span class="label">方式</span>
+              <el-radio-group v-model="splatReconstructMode" size="small">
+                <el-radio-button value="traditional">传统（环绕/多角度）</el-radio-button>
+                <el-radio-button value="street" :disabled="!splatStreetAvailable">长街景（向前走）</el-radio-button>
+              </el-radio-group>
+            </div>
+            <div v-if="!splatStreetAvailable && splatStreetBlockReason" class="splat-opt-warn">
+              {{ splatStreetBlockReason }}
+            </div>
+            <div class="splat-opt-row">
               <span class="label">质量</span>
               <el-radio-group v-model="splatQuality" size="small">
                 <el-radio-button value="fast">快速</el-radio-button>
@@ -1182,7 +1226,7 @@
                 <el-radio-button value="fine">精细</el-radio-button>
               </el-radio-group>
             </div>
-            <div class="splat-opt-row">
+            <div v-if="splatReconstructMode !== 'street'" class="splat-opt-row">
               <span class="label">素材</span>
               <el-radio-group v-model="splatInputType" size="small">
                 <el-radio-button value="auto">自动</el-radio-button>
@@ -1190,7 +1234,7 @@
                 <el-radio-button value="pano">全景</el-radio-button>
               </el-radio-group>
             </div>
-            <div v-if="splatExtraVideoOptions.length" class="splat-opt-row splat-opt-extra">
+            <div v-if="splatReconstructMode !== 'street' && splatExtraVideoOptions.length" class="splat-opt-row splat-opt-extra">
               <span class="label">补拍</span>
               <el-select
                 v-model="splatExtraPhotoIds"
@@ -1214,7 +1258,17 @@
           </div>
 
           <div class="splat-job-tip">
-            重建成功后写入相册（「3D」标记）。1050 Ti 建议先用「快速」。可勾选「补拍」把多段前进视频合成同一场景；全景约 2:1 会展开六面；也可用 OOOSplat 导出后「导入 PLY」。GPS 定尺需至少两段带坐标且直线间距≥约 8m 的视频（单点 GPS 无法定尺度）。
+            <template v-if="splatReconstructMode === 'street' && splatStreetAvailable">
+              长街景走 VGGT-Long++（适合运动相机一直向前）。不经过 COLMAP/Brush，不影响传统重建。需本机已安装 VGGT 与权重；当前
+              {{ splatStatus?.gpuName || 'GPU' }}
+              <template v-if="splatStatus?.gpuVramMb">（约 {{ Math.round(splatStatus.gpuVramMb / 1024) }}GB）</template>
+              可用「快速/均衡」，会较慢。
+            </template>
+            <template v-else>
+              传统重建：COLMAP + Brush/OOOBrush。适合环绕、多角度。重建成功后写入相册（「3D」标记）。可勾选「补拍」；全景约 2:1 会展开六面；也可用 OOOSplat「导入 PLY」。
+              <template v-if="splatStatus?.imuReady">已关联 IMU：将按陀螺仪运动选帧，有利于估轨迹。</template>
+              <template v-else>未关联 IMU 时仍为均匀抽帧；可用工具栏「导入IMU」。</template>
+            </template>
           </div>
         </div>
         <div v-if="splatStatus?.plyReady" class="splat-job-viewer">
@@ -1253,7 +1307,7 @@
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { isExternal } from '@/utils/validate'
 import { getAlbum, updateAlbum, listAlbum, addAlbum } from '@/api/photos/album'
-import { listPhoto, uploadPhoto, delPhoto, updatePhoto, listDrawPresets, drawPhoto, drawPhotoBatch, getVideoProxyStatus, ensureVideoProxy, getSplatStatus, startSplatJob, cancelSplatJob, deleteSplatJob, importSplatPly } from '@/api/photos/photo'
+import { listPhoto, uploadPhoto, delPhoto, updatePhoto, listDrawPresets, drawPhoto, drawPhotoBatch, getVideoProxyStatus, ensureVideoProxy, getSplatStatus, startSplatJob, cancelSplatJob, deleteSplatJob, importSplatPly, importPhotoImu, discoverPhotoImu } from '@/api/photos/photo'
 import { videoPlaySrc } from '@/utils/videoProxy'
 import { photoMediumSrc, photoOriginalSrc } from '@/utils/photoMedia'
 import usePhotoScoreStore from '@/store/modules/photoScore'
@@ -1752,13 +1806,33 @@ const splatPhoto = ref(null)
 const splatStatus = ref(null)
 const splatStarting = ref(false)
 const splatImporting = ref(false)
+const imuImporting = ref(false)
+const imuDiscovering = ref(false)
 const splatQuality = ref('balanced')
 const splatInputType = ref('auto')
+/** traditional = COLMAP+Brush；street = VGGT 长街景（独立管线） */
+const splatReconstructMode = ref('traditional')
 const splatExtraPhotoIds = ref([])
 const splatPlyInputRef = ref(null)
+const imuInputRef = ref(null)
 const splatLogPreRef = ref(null)
 let splatPollTimer = null
 let splatLogPinnedBottom = true
+
+/** 后端 nvidia-smi：显存不足（如 1050 Ti 4G）时禁用长街景 */
+const splatStreetAvailable = computed(() => splatStatus.value?.streetAvailable === true)
+const splatStreetBlockReason = computed(() => {
+  const st = splatStatus.value
+  if (!st || st.streetAvailable === true) return ''
+  return st.streetUnavailableReason
+    || '当前显卡不支持长街景（需约 6GB+ 显存，推荐 RTX 4060 8GB），请使用传统重建。'
+})
+
+watch(splatStreetAvailable, (ok) => {
+  if (!ok && splatReconstructMode.value === 'street') {
+    splatReconstructMode.value = 'traditional'
+  }
+})
 
 const splatExtraVideoOptions = computed(() => {
   const primaryId = splatPhoto.value?.photoId
@@ -1831,6 +1905,8 @@ const splatMetaLine = computed(() => {
   if (!st) return ''
   const parts = []
   const qMap = { fast: '快速', balanced: '均衡', fine: '精细' }
+  if (st.reconstructMode === 'street') parts.push('长街景')
+  else if (st.reconstructMode === 'traditional') parts.push('传统')
   if (st.quality) parts.push(qMap[st.quality] || st.quality)
   if (st.videoCount != null && st.videoCount > 0) parts.push(`${st.videoCount} 段视频`)
   if (st.frameCount != null) parts.push(`${st.frameCount} 帧`)
@@ -2047,7 +2123,11 @@ async function openSplatDialog(item) {
   splatOpen.value = true
   splatStatus.value = null
   splatExtraPhotoIds.value = []
+  splatReconstructMode.value = 'traditional'
   await refreshSplatStatus()
+  if (!splatStreetAvailable.value && splatReconstructMode.value === 'street') {
+    splatReconstructMode.value = 'traditional'
+  }
   const st = splatStatus.value?.status
   if (st === 'running' || st === 'pending') {
     startSplatPoll()
@@ -2104,6 +2184,60 @@ async function onSplatPlySelected(e) {
   }
 }
 
+function triggerImuImport() {
+  imuInputRef.value?.click?.()
+}
+
+async function onImuFilesSelected(e) {
+  const files = Array.from(e?.target?.files || [])
+  if (e?.target) e.target.value = ''
+  if (!files.length) return
+  const aid = Number(album.value?.albumId || route.params.albumId)
+  if (!aid) {
+    proxy.$modal.msgError('无法确定相册')
+    return
+  }
+  // 当前预览若是视频，可作为强制挂载目标（改名视频也能导入）
+  const current = currentMedia.value || splatPhoto.value
+  const forcePhotoId = current && Number(current.fileType) === 2 ? current.photoId : null
+  imuImporting.value = true
+  try {
+    const res = await importPhotoImu(aid, files, forcePhotoId)
+    const data = res?.data || res
+    const msg = data?.message || 'IMU 导入完成'
+    const unmatched = data?.unmatchedStems || []
+    if (unmatched.length) {
+      proxy.$modal.msgWarning(`${msg}；未匹配：${unmatched.join(', ')}`)
+    } else {
+      proxy.$modal.msgSuccess(msg)
+    }
+    await loadPhotos(true)
+  } catch (err) {
+    proxy.$modal.msgError(err?.message || 'IMU 导入失败')
+  } finally {
+    imuImporting.value = false
+  }
+}
+
+async function runImuDiscover() {
+  const aid = Number(album.value?.albumId || route.params.albumId)
+  if (!aid) {
+    proxy.$modal.msgError('无法确定相册')
+    return
+  }
+  imuDiscovering.value = true
+  try {
+    const res = await discoverPhotoImu(aid)
+    const data = res?.data || res
+    proxy.$modal.msgSuccess(data?.message || '扫描完成')
+    await loadPhotos(true)
+  } catch (err) {
+    proxy.$modal.msgError(err?.message || '扫描失败')
+  } finally {
+    imuDiscovering.value = false
+  }
+}
+
 async function onStartSplat() {
   const sourceId = splatRebuildSourceId.value
   if (!sourceId) {
@@ -2111,6 +2245,11 @@ async function onStartSplat() {
     return
   }
   if (splatStarting.value) return
+  if (splatReconstructMode.value === 'street' && !splatStreetAvailable.value) {
+    splatReconstructMode.value = 'traditional'
+    splatMsg('warning', splatStreetBlockReason.value || '当前显卡不支持长街景')
+    return
+  }
   if (splatStatus.value?.plyReady) {
     try {
       await confirmAboveSplat('将重新本机重建并覆盖现有 3D 产物，是否继续？', {
@@ -2128,10 +2267,12 @@ async function onStartSplat() {
     message: '正在启动本机重建…'
   }
   try {
+    const mode = splatReconstructMode.value || 'traditional'
     const res = await startSplatJob(sourceId, {
       quality: splatQuality.value || 'balanced',
-      inputType: splatInputType.value || 'auto',
-      extraPhotoIds: splatExtraPhotoIds.value || []
+      inputType: mode === 'street' ? 'auto' : (splatInputType.value || 'auto'),
+      reconstructMode: mode,
+      extraPhotoIds: mode === 'street' ? [] : (splatExtraPhotoIds.value || [])
     })
     const data = res?.data !== undefined ? res.data : res
     splatStatus.value = data || prevStatus
@@ -5345,6 +5486,13 @@ body > .el-overlay:has(.above-media-draw-dialog) {
   flex-shrink: 0;
   font-size: 13px;
   color: #909399;
+}
+
+.splat-opt-warn {
+  margin: -2px 0 2px 46px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #b88230;
 }
 
 .splat-opt-extra .label {

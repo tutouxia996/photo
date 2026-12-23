@@ -71,4 +71,16 @@
 | `scripts/deploy-template/bin/install-frpc.bat` | 家里安装 frpc |
 | `scripts/deploy-template/bin/start-frp.bat` | 家里启动穿透 |
 
+## 六、大文件上传（413）
+
+云上 nginx 默认曾限制 `client_max_body_size 100m`，超过约 100MB 会返回 **413**（前端显示「系统接口413异常」）。  
+仓库脚本已改为 **30g**（与 Spring multipart 对齐）。若线上仍是旧值，SSH 执行：
+
+```bash
+sudo sed -i 's/client_max_body_size[[:space:]]*[0-9]\+[mMkKgG]\?;/client_max_body_size 30g;/g' /etc/nginx/sites-available/album
+# certbot 可能改过 sites-enabled 下的同名配置，一并检查：
+sudo grep -R client_max_body /etc/nginx/
+sudo nginx -t && sudo systemctl reload nginx
+```
+
 旧文档 `doc/Cloudflare固定域名隧道.md` 仅作历史参考，外网请改用本文方案。

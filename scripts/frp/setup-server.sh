@@ -69,7 +69,8 @@ server {
     listen 80;
     server_name ${DOMAIN};
 
-    client_max_body_size 100m;
+    # 与 Spring multipart 上限对齐；相册含大视频上传
+    client_max_body_size 30g;
 
     location / {
         proxy_pass http://127.0.0.1:18080;

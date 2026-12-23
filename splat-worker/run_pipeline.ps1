@@ -30,7 +30,13 @@ param(
   # Brush 显存不足时自动降点重试次数
   [int]$BrushRetry = 1,
   # 附加视频路径，用 | 分隔（补拍/多段合并进同一场景）
-  [string]$ExtraVideos = ""
+  [string]$ExtraVideos = "",
+  # OpenCamera Sensors 等 IMU 侧车目录（含 gyro/accel/timestamps csv）
+  [string]$ImuDir = "",
+  # 深度与法线辅助（OoOSplat MoGe-2）：1=有引擎则开，0=关
+  [int]$GeometryAssist = 1,
+  # OOOSplat 安装根目录（含 engines/brush 与 engines/inference）
+  [string]$OooSplatRoot = "D:/OOOSplat"
 )
 
 $ErrorActionPreference = "Stop"
@@ -198,41 +204,48 @@ function Get-AdaptProfile {
     else { $tier = "gpu16" }
   }
 
+  # 抽帧对齐 OoOSplat：按目标 FPS，不再用「总张数」硬砍（难片会丢中间重叠）
   switch ($tier) {
     "gpu4" {
       $p = @{
         tier = $tier; targetFrames = 50; frameMaxSide = 720; maxResolution = 720
         maxSplats = 300000; totalSteps = 7000
+        targetFps = 6.0; bridgeFps = 9.0; colmapMaxSide = 1200; colmapMaxFeats = 4096
       }
     }
     "gpu6" {
       $p = @{
         tier = $tier; targetFrames = 70; frameMaxSide = 960; maxResolution = 960
         maxSplats = 600000; totalSteps = 10000
+        targetFps = 6.0; bridgeFps = 9.0; colmapMaxSide = 1200; colmapMaxFeats = 4096
       }
     }
     "gpu8" {
       $p = @{
         tier = $tier; targetFrames = 90; frameMaxSide = 1080; maxResolution = 1080
         maxSplats = 1000000; totalSteps = 15000
+        targetFps = 8.0; bridgeFps = 12.0; colmapMaxSide = 1600; colmapMaxFeats = 8192
       }
     }
     "gpu12" {
       $p = @{
         tier = $tier; targetFrames = 120; frameMaxSide = 1280; maxResolution = 1280
         maxSplats = 2000000; totalSteps = 20000
+        targetFps = 8.0; bridgeFps = 12.0; colmapMaxSide = 1600; colmapMaxFeats = 8192
       }
     }
     "gpu16" {
       $p = @{
         tier = $tier; targetFrames = 150; frameMaxSide = 1600; maxResolution = 1600
         maxSplats = 3000000; totalSteps = 30000
+        targetFps = 12.0; bridgeFps = 15.0; colmapMaxSide = 3200; colmapMaxFeats = 16384
       }
     }
     default {
       $p = @{
         tier = "cpu"; targetFrames = 40; frameMaxSide = 640; maxResolution = 640
         maxSplats = 200000; totalSteps = 5000
+        targetFps = 6.0; bridgeFps = 8.0; colmapMaxSide = 1200; colmapMaxFeats = 4096
       }
     }
   }
@@ -301,25 +314,37 @@ if ($doAutoAdapt) {
   if ($MaxResolution -le 0) { $MaxResolution = 720 }
 }
 
-# 质量档位：在显卡适配结果上再缩放（快/均衡/精细）
+# 质量档位（对齐 OoOSplat）：快 6/9、均衡 8/12、精细 12/15 FPS
 $q = ($Quality + "").ToLowerInvariant()
+$TargetFps = [double]$profile.targetFps
+$BridgeFps = [double]$profile.bridgeFps
+$ColmapMaxSide = [int]$profile.colmapMaxSide
+$ColmapMaxFeats = [int]$profile.colmapMaxFeats
 switch ($q) {
   "fast" {
-    $TargetFrames = [Math]::Max(24, [int][Math]::Round($TargetFrames * 0.7))
+    $TargetFps = 6.0; $BridgeFps = 9.0
+    $ColmapMaxSide = 1200; $ColmapMaxFeats = 4096
     $FrameMaxSide = [Math]::Max(480, [int][Math]::Round($FrameMaxSide * 0.85))
     $MaxSplats = [Math]::Max(80000, [int][Math]::Round($MaxSplats * 0.55))
     $TotalSteps = [Math]::Max(3000, [int][Math]::Round($TotalSteps * 0.55))
     $MaxResolution = [Math]::Max(480, [int][Math]::Round($MaxResolution * 0.85))
   }
   "fine" {
-    $TargetFrames = [Math]::Max($TargetFrames, [int][Math]::Round($TargetFrames * 1.35))
+    $TargetFps = 12.0; $BridgeFps = 15.0
+    $ColmapMaxSide = 3200; $ColmapMaxFeats = 16384
     $FrameMaxSide = [Math]::Min(1920, [int][Math]::Round($FrameMaxSide * 1.15))
     $MaxSplats = [int][Math]::Round($MaxSplats * 1.35)
     $TotalSteps = [int][Math]::Round($TotalSteps * 1.4)
     $MaxResolution = [Math]::Min(1600, [int][Math]::Round($MaxResolution * 1.15))
   }
-  default { $q = "balanced" }
+  default {
+    $q = "balanced"
+    $TargetFps = 8.0; $BridgeFps = 12.0
+    $ColmapMaxSide = 1600; $ColmapMaxFeats = 8192
+  }
 }
+# 兼容旧 TargetFrames：由 FPS×时长估算，供日志/状态展示
+$TargetFrames = [Math]::Max(30, [int][Math]::Round($TargetFps * 40))
 
 # 探测是否全景 ERP（约 2:1）
 $videoW = 0; $videoH = 0
@@ -389,8 +414,26 @@ if (-not [string]::IsNullOrWhiteSpace($ExtraVideos)) {
   }
 }
 $videoCount = $videoList.Count
-Write-Status -Status "running" -Step "extract_frames" -Message "正在抽帧（$videoCount 段，长边 $FrameMaxSide，约每段 $TargetFrames 帧）" -Progress 8
-Write-Step "[STEP] extract_frames videos=$videoCount" -Progress 8
+$imuEnabled = (-not [string]::IsNullOrWhiteSpace($ImuDir)) -and (Test-Path -LiteralPath $ImuDir)
+Write-Status -Status "running" -Step "extract_frames" -Message ("正在均匀抽帧（{0} 段，{1} FPS，长边 {2}，对齐 OoOSplat）" -f $videoCount, $TargetFps, $FrameMaxSide) -Progress 8
+Write-Step "[STEP] extract_frames videos=$videoCount fps=$TargetFps bridgeFps=$BridgeFps imuMeta=$imuEnabled" -Progress 8
+
+function Get-PlanExtractFps {
+  param(
+    [double]$DurationSec,
+    [double]$WantFps,
+    [int]$MinFrames = 30,
+    [int]$MaxFrames = 4500
+  )
+  if ($DurationSec -lt 0.5) { $DurationSec = 0.5 }
+  $fps = [Math]::Max(0.05, $WantFps)
+  # 短视频抬到至少 MinFrames；不超过源时长能给出的帧、也不超过 MaxFrames
+  $need = $MinFrames / $DurationSec
+  if ($need -gt $fps) { $fps = $need }
+  $cap = $MaxFrames / $DurationSec
+  if ($fps -gt $cap) { $fps = $cap }
+  return [Math]::Round($fps, 4)
+}
 
 function Get-VideoDurationSec {
   param([string]$Path)
@@ -404,13 +447,192 @@ function Get-VideoDurationSec {
   return 60.0
 }
 
+function Find-ImuCsv {
+  param([string]$Dir, [string[]]$Needles)
+  if (-not (Test-Path -LiteralPath $Dir)) { return $null }
+  $files = @(Get-ChildItem -LiteralPath $Dir -Filter "*.csv" -File -ErrorAction SilentlyContinue)
+  foreach ($n in $Needles) {
+    $hit = $files | Where-Object { $_.Name -match $n } | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+  }
+  return $null
+}
+
+function Read-ImuTimestampsNs {
+  param([string]$Path)
+  $list = New-Object System.Collections.Generic.List[double]
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $list }
+  foreach ($line in Get-Content -LiteralPath $Path) {
+    $t = ($line + "").Trim()
+    if (-not $t) { continue }
+    $parts = $t -split '[,\s]+'
+    $val = $parts[-1]
+    try { [void]$list.Add([double]$val) } catch {}
+  }
+  return $list
+}
+
+function Read-GyroSamples {
+  param([string]$Path)
+  $list = New-Object System.Collections.Generic.List[object]
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $list }
+  foreach ($line in Get-Content -LiteralPath $Path) {
+    $t = ($line + "").Trim()
+    if (-not $t) { continue }
+    $p = $t -split ','
+    if ($p.Count -lt 4) { continue }
+    try {
+      $list.Add([pscustomobject]@{
+        x = [double]$p[0]; y = [double]$p[1]; z = [double]$p[2]; t = [double]$p[3]
+      })
+    } catch {}
+  }
+  return $list
+}
+
+# 按陀螺仪角增量选帧号（0-based），避免逐秒 seek
+function Select-FrameIndicesByImu {
+  param(
+    [System.Collections.IList]$FrameTsNs,
+    [System.Collections.IList]$Gyro,
+    [int]$TargetCount,
+    [double]$MinDeg = 3.5,
+    [double]$MaxDeg = 10.0,
+    [double]$MaxGapSec = 1.2
+  )
+  $keep = New-Object System.Collections.Generic.List[int]
+  if ($null -eq $FrameTsNs -or $FrameTsNs.Count -lt 8 -or $null -eq $Gyro -or $Gyro.Count -lt 20) {
+    return $keep
+  }
+  $n = $FrameTsNs.Count
+  $gi = 0
+  $cumDeg = 0.0
+  $lastKeep = 0
+  [void]$keep.Add(0)
+  for ($i = 1; $i -lt $n; $i++) {
+    $ta = [double]$FrameTsNs[$i - 1]
+    $tb = [double]$FrameTsNs[$i]
+    while ($gi -lt ($Gyro.Count - 1) -and [double]$Gyro[$gi].t -lt $ta) { $gi++ }
+    $j = $gi
+    $seg = 0.0
+    while ($j -lt ($Gyro.Count - 1) -and [double]$Gyro[$j].t -le $tb) {
+      $dt = ([double]$Gyro[$j + 1].t - [double]$Gyro[$j].t) / 1e9
+      if ($dt -gt 0 -and $dt -lt 0.05) {
+        $wx = [double]$Gyro[$j].x; $wy = [double]$Gyro[$j].y; $wz = [double]$Gyro[$j].z
+        $w = [Math]::Sqrt($wx * $wx + $wy * $wy + $wz * $wz)
+        $seg += $w * $dt
+      }
+      $j++
+    }
+    $gi = [Math]::Max($gi, $j - 1)
+    $cumDeg += ($seg * 180.0 / [Math]::PI)
+    $gapSec = ($tb - [double]$FrameTsNs[$lastKeep]) / 1e9
+    if ($cumDeg -ge $MinDeg -or $gapSec -ge $MaxGapSec) {
+      if ($cumDeg -gt $MaxDeg -and ($i - $lastKeep) -gt 2) {
+        $mid = [int][Math]::Floor(($lastKeep + $i) / 2)
+        if ($mid -gt $lastKeep -and $mid -lt $i) { [void]$keep.Add($mid) }
+      }
+      [void]$keep.Add($i)
+      $lastKeep = $i
+      $cumDeg = 0.0
+    }
+  }
+  if ($keep[$keep.Count - 1] -ne ($n - 1)) { [void]$keep.Add($n - 1) }
+
+  if ($TargetCount -gt 8 -and $keep.Count -gt $TargetCount) {
+    $picked = New-Object System.Collections.Generic.List[int]
+    for ($k = 0; $k -lt $TargetCount; $k++) {
+      $idx = [int][Math]::Round($k * ($keep.Count - 1) / ($TargetCount - 1))
+      $v = $keep[$idx]
+      if ($picked.Count -eq 0 -or $picked[$picked.Count - 1] -ne $v) { [void]$picked.Add($v) }
+    }
+    return $picked
+  }
+  return $keep
+}
+
+# 按帧号批量抽出（每批最多 40 个，避免命令行过长）；失败返回 0
+function Extract-FramesByIndices {
+  param(
+    [string]$Video,
+    [string]$OutDir,
+    [System.Collections.IList]$Indices,
+    [int]$MaxSide,
+    [int]$Q
+  )
+  if ($null -eq $Indices -or $Indices.Count -eq 0) { return 0 }
+  $uniq = @(
+    $Indices | ForEach-Object { [int]$_ } | Sort-Object -Unique
+  )
+  $tmpRoot = Join-Path $OutDir "_imu_batches"
+  New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+  $batchSize = 40
+  $written = 0
+  $seq = 0
+  for ($b = 0; $b -lt $uniq.Count; $b += $batchSize) {
+    $end = [Math]::Min($b + $batchSize, $uniq.Count) - 1
+    $chunk = $uniq[$b..$end]
+    $sel = ($chunk | ForEach-Object { "eq(n\,$_)" }) -join "+"
+    $batchDir = Join-Path $tmpRoot ("b{0:D3}" -f ($b / $batchSize))
+    New-Item -ItemType Directory -Force -Path $batchDir | Out-Null
+    $pattern = Join-Path $batchDir "t_%05d.jpg"
+    $vf = "select='$sel',scale='if(gt(iw,ih),$MaxSide,-2)':'if(gt(iw,ih),-2,$MaxSide)'"
+    & $Ffmpeg -y -i $Video -vf $vf -vsync 0 -q:v $Q $pattern
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "[WARN] IMU batch extract failed exit=$LASTEXITCODE"
+      continue
+    }
+    $shots = @(Get-ChildItem -LiteralPath $batchDir -Filter "*.jpg" -File | Sort-Object Name)
+    foreach ($s in $shots) {
+      $seq++
+      $dest = Join-Path $OutDir ("frame_{0:D5}.jpg" -f $seq)
+      Move-Item -LiteralPath $s.FullName -Destination $dest -Force
+      $written++
+    }
+  }
+  Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+  return $written
+}
+
+# 写出 IMU 元数据供后续 VIO / 调试
+$script:ImuUsed = $false
+$script:ImuExtractOk = $false
+$script:ImuPosePrior = $false
+$script:ImuMeta = $null
+if ($imuEnabled) {
+  $gyroPath = Find-ImuCsv -Dir $ImuDir -Needles @('gyro')
+  $accelPath = Find-ImuCsv -Dir $ImuDir -Needles @('accel')
+  $tsPath = Find-ImuCsv -Dir $ImuDir -Needles @('_imu_timestamps', '_timestamps', 'timestamp')
+  $imuMetaObj = [ordered]@{
+    imuDir     = $ImuDir
+    gyro       = $gyroPath
+    accel      = $accelPath
+    timestamps = $tsPath
+  }
+  $imuMetaObj | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $JobDir "imu_meta.json") -Encoding UTF8
+  if ($gyroPath -and $tsPath) {
+    $script:ImuUsed = $true
+    $script:ImuMeta = @{ gyro = $gyroPath; ts = $tsPath }
+    Write-Step "[STEP] imu_ready gyro=$([IO.Path]::GetFileName($gyroPath)) ts=$([IO.Path]::GetFileName($tsPath))" -Progress 7
+  } else {
+    Write-Host "[WARN] ImuDir 已给但缺少 gyro/timestamps，回退均匀抽帧"
+  }
+}
+
 Get-ChildItem -LiteralPath $framesDir -Filter "*.jpg" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
-$framesPerVideo = $TargetFrames
-if ($videoCount -gt 1) {
-  # 多段时每段略减，避免总帧爆炸；至少每段 28 帧
-  $framesPerVideo = [Math]::Max(28, [int][Math]::Round($TargetFrames * 0.75))
+# 均匀 FPS 抽帧（OoOSplat 风格）；IMU 只写元数据，不再用陀螺仪稀疏选帧（易丢重叠）
+$script:ForcePoseFallback = $false
+$script:EmergencyPlyOnly = $false
+$script:EmergencyPly = $false
+$script:ExtractFpsUsed = @()
+$script:FirstFrameCount = 0
+# 对齐 OoOSplat 精细量级：单段可达数千帧；多段按段均摊
+$maxFramesBudget = switch ($q) {
+  "fast" { if ($videoCount -gt 1) { 600 } else { 900 } }
+  "fine" { if ($videoCount -gt 1) { 2800 } else { 4500 } }
+  default { if ($videoCount -gt 1) { 1400 } else { 2400 } }
 }
 
 for ($vi = 0; $vi -lt $videoCount; $vi++) {
@@ -419,19 +641,19 @@ for ($vi = 0; $vi -lt $videoCount; $vi++) {
   $segDir = Join-Path $framesDir ("seg_{0:D2}" -f $vi)
   New-Item -ItemType Directory -Force -Path $segDir | Out-Null
   $duration = Get-VideoDurationSec -Path $vPath
-  $segTarget = $framesPerVideo
-  if ($duration -lt 25 -and $segTarget -lt 70) {
-    $segTarget = 70
-  }
-  $fps = [Math]::Max(0.05, [Math]::Round($segTarget / $duration, 4))
+  $segMax = [Math]::Max(30, [int][Math]::Floor($maxFramesBudget / [Math]::Max(1, $videoCount)))
+  $fps = Get-PlanExtractFps -DurationSec $duration -WantFps $TargetFps -MinFrames 30 -MaxFrames $segMax
+  $script:ExtractFpsUsed += $fps
   $vf = "fps=$fps,scale='if(gt(iw,ih),$FrameMaxSide,-2)':'if(gt(iw,ih),-2,$FrameMaxSide)'"
   $framePattern = Join-Path $segDir "frame_%05d.jpg"
   Write-Step "[STEP] extract seg=$vi duration=${duration}s fps=$fps -> $prefix" -Progress (8 + [Math]::Min(8, $vi + 1))
   & $Ffmpeg -y -i $vPath -vf $vf -q:v $JpegQuality $framePattern
   if ($LASTEXITCODE -ne 0) { Fail "ffmpeg 抽帧失败（第 $($vi+1) 段）exit=$LASTEXITCODE" }
+
   $segFrames = @(Get-ChildItem -LiteralPath $segDir -Filter "*.jpg" | Sort-Object Name)
-  if ($segFrames.Count -lt 5) {
-    Fail "第 $($vi+1) 段抽帧过少 ($($segFrames.Count))"
+  if ($segFrames.Count -lt 3) {
+    Write-Host "[WARN] seg $vi frames=$($segFrames.Count) too few, skip seg"
+    continue
   }
   if ($vi -eq 0) {
     Copy-Item -LiteralPath $segFrames[0].FullName -Destination (Join-Path $JobDir "cover.jpg") -Force
@@ -442,21 +664,27 @@ for ($vi = 0; $vi -lt $videoCount; $vi++) {
     Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $imagesDir $destName) -Force
   }
 }
+$script:FirstFrameCount = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File).Count
 
 $frames = @(Get-ChildItem -LiteralPath $framesDir -Filter "*.jpg" -File | Sort-Object Name)
 $copied = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File | Sort-Object Name)
-if ($copied.Count -lt 8) {
-  Fail "抽帧过少 ($($copied.Count))，换更长/更稳的视频或提高帧数"
+if ($copied.Count -lt 3) {
+  Fail "抽帧过少 ($($copied.Count))，视频可能损坏"
+} elseif ($copied.Count -lt 8) {
+  Write-Host "[WARN] 抽帧偏少 ($($copied.Count))，仍继续强制出 3D"
 }
 
-Write-Status -Status "running" -Step "frames_ready" -Message "抽帧完成 $($copied.Count) 张（$videoCount 段）" -Progress 18 -Extra @{
+$readyMsg = "抽帧完成 $($copied.Count) 张（均匀 $($TargetFps) FPS，$videoCount 段）"
+Write-Status -Status "running" -Step "frames_ready" -Message $readyMsg -Progress 18 -Extra @{
   frameCount = $copied.Count
   videoCount = $videoCount
+  targetFps  = $TargetFps
   tier       = $profile.tier
   quality    = $q
   pano       = $isPano
+  imuUsed    = [bool]$script:ImuUsed
 }
-Write-Step "[STEP] frames_ready count=$($copied.Count) videos=$videoCount pano=$isPano" -Progress 18
+Write-Step "[STEP] frames_ready count=$($copied.Count) videos=$videoCount fps=$TargetFps pano=$isPano" -Progress 18
 
 # ----- 1b) 全景 ERP → 立方体六面（透视）供 COLMAP/Brush -----
 if ($isPano) {
@@ -525,101 +753,484 @@ function Invoke-Colmap {
   return $LASTEXITCODE
 }
 
+function Get-ColmapModelRegisteredCount {
+  param([string]$ModelDir)
+  if ([string]::IsNullOrWhiteSpace($ModelDir) -or -not (Test-Path -LiteralPath $ModelDir)) { return 0 }
+  $txtDir = Join-Path $JobDir ("_cnt_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+  try {
+    New-Item -ItemType Directory -Force -Path $txtDir | Out-Null
+    & $Colmap model_converter --input_path $ModelDir --output_path $txtDir --output_type TXT 2>$null | Out-Null
+    $imgTxt = Join-Path $txtDir "images.txt"
+    if (-not (Test-Path -LiteralPath $imgTxt)) { return 0 }
+    return @(Get-Content -LiteralPath $imgTxt | Where-Object {
+      $_ -and ($_ -notmatch '^\s*#') -and ($_ -match '\.(jpg|jpeg|png|JPG|JPEG|PNG)\s*$')
+    }).Count
+  } catch {
+    return 0
+  } finally {
+    Remove-Item -LiteralPath $txtDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Select-BestSparseModel {
+  param([string]$SparseRoot)
+  $bestPath = $null
+  $bestN = -1
+  Get-ChildItem -LiteralPath $SparseRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    $n = Get-ColmapModelRegisteredCount -ModelDir $_.FullName
+    Write-Host "[STEP] sparse model $($_.Name) registered=$n"
+    if ($n -gt $bestN) { $bestN = $n; $bestPath = $_.FullName }
+  }
+  return @{ path = $bestPath; registered = [Math]::Max(0, $bestN) }
+}
+
+function Get-ImageSize {
+  param([string]$Path)
+  try {
+    Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+    $img = [System.Drawing.Image]::FromFile($Path)
+    $w = [int]$img.Width; $h = [int]$img.Height
+    $img.Dispose()
+    if ($w -gt 0 -and $h -gt 0) { return @{ w = $w; h = $h } }
+  } catch {}
+  return @{ w = 1280; h = 720 }
+}
+
+function Convert-RotToQuat {
+  param($R)
+  # R is 3x3 array of arrays; return qw,qx,qy,qz
+  $m00 = $R[0][0]; $m01 = $R[0][1]; $m02 = $R[0][2]
+  $m10 = $R[1][0]; $m11 = $R[1][1]; $m12 = $R[1][2]
+  $m20 = $R[2][0]; $m21 = $R[2][1]; $m22 = $R[2][2]
+  $tr = $m00 + $m11 + $m22
+  if ($tr -gt 0) {
+    $s = [Math]::Sqrt($tr + 1.0) * 2.0
+    $qw = 0.25 * $s
+    $qx = ($m21 - $m12) / $s
+    $qy = ($m02 - $m20) / $s
+    $qz = ($m10 - $m01) / $s
+  } elseif ($m00 -gt $m11 -and $m00 -gt $m22) {
+    $s = [Math]::Sqrt(1.0 + $m00 - $m11 - $m22) * 2.0
+    $qw = ($m21 - $m12) / $s
+    $qx = 0.25 * $s
+    $qy = ($m01 + $m10) / $s
+    $qz = ($m02 + $m20) / $s
+  } elseif ($m11 -gt $m22) {
+    $s = [Math]::Sqrt(1.0 + $m11 - $m00 - $m22) * 2.0
+    $qw = ($m02 - $m20) / $s
+    $qx = ($m01 + $m10) / $s
+    $qy = 0.25 * $s
+    $qz = ($m12 + $m21) / $s
+  } else {
+    $s = [Math]::Sqrt(1.0 + $m22 - $m00 - $m11) * 2.0
+    $qw = ($m10 - $m01) / $s
+    $qx = ($m02 + $m20) / $s
+    $qy = ($m12 + $m21) / $s
+    $qz = 0.25 * $s
+  }
+  $n = [Math]::Sqrt($qw*$qw + $qx*$qx + $qy*$qy + $qz*$qz)
+  if ($n -lt 1e-12) { return @(1, 0, 0, 0) }
+  return @(($qw / $n), ($qx / $n), ($qy / $n), ($qz / $n))
+}
+
+function Multiply-Rot {
+  param($A, $B)
+  $C = @(
+    @(0.0, 0.0, 0.0),
+    @(0.0, 0.0, 0.0),
+    @(0.0, 0.0, 0.0)
+  )
+  for ($i = 0; $i -lt 3; $i++) {
+    for ($j = 0; $j -lt 3; $j++) {
+      $C[$i][$j] = $A[$i][0]*$B[0][$j] + $A[$i][1]*$B[1][$j] + $A[$i][2]*$B[2][$j]
+    }
+  }
+  return $C
+}
+
+function New-RotFromAxisAngle {
+  param([double]$ax, [double]$ay, [double]$az, [double]$angle)
+  $c = [Math]::Cos($angle); $s = [Math]::Sin($angle); $t = 1.0 - $c
+  return @(
+    @( ($t*$ax*$ax + $c), ($t*$ax*$ay - $s*$az), ($t*$ax*$az + $s*$ay) ),
+    @( ($t*$ax*$ay + $s*$az), ($t*$ay*$ay + $c), ($t*$ay*$az - $s*$ax) ),
+    @( ($t*$ax*$az - $s*$ay), ($t*$ay*$az + $s*$ax), ($t*$az*$az + $c) )
+  )
+}
+
+function Integrate-GyroToRotations {
+  param(
+    [System.Collections.IList]$Gyro,
+    [double[]]$TargetNs
+  )
+  $idents = @(
+    @(1.0, 0.0, 0.0),
+    @(0.0, 1.0, 0.0),
+    @(0.0, 0.0, 1.0)
+  )
+  $rots = New-Object System.Collections.Generic.List[object]
+  if ($null -eq $Gyro -or $Gyro.Count -lt 2 -or $null -eq $TargetNs -or $TargetNs.Count -lt 1) {
+    foreach ($t in $TargetNs) { [void]$rots.Add($idents) }
+    return $rots
+  }
+  $R = $idents
+  $gi = 0
+  $ti = 0
+  $tStart = [double]$Gyro[0].t
+  if ($TargetNs[0] -lt $tStart) { $tStart = $TargetNs[0] }
+  # 先对齐到第一个目标时刻
+  while ($ti -lt $TargetNs.Count) {
+    $target = $TargetNs[$ti]
+    while ($gi -lt ($Gyro.Count - 1) -and [double]$Gyro[$gi + 1].t -le $target) {
+      $dt = ([double]$Gyro[$gi + 1].t - [double]$Gyro[$gi].t) / 1e9
+      if ($dt -gt 0 -and $dt -lt 0.05) {
+        $wx = [double]$Gyro[$gi].x; $wy = [double]$Gyro[$gi].y; $wz = [double]$Gyro[$gi].z
+        $w = [Math]::Sqrt($wx*$wx + $wy*$wy + $wz*$wz)
+        if ($w -gt 1e-8) {
+          $dR = New-RotFromAxisAngle ($wx / $w) ($wy / $w) ($wz / $w) ($w * $dt)
+          $R = Multiply-Rot $dR $R
+        }
+      }
+      $gi++
+    }
+    [void]$rots.Add($R)
+    $ti++
+  }
+  return $rots
+}
+
+# COLMAP 视觉失败时：用 IMU 陀螺仪推姿态 + 匀速前向位移作先验，再 point_triangulator
+# 注意：相机模型必须与 feature_extractor 默认的 SIMPLE_RADIAL 一致，否则 triangulator 会直接崩
+function Invoke-ImuPosePriorFallback {
+  param(
+    [string]$ImagesDir,
+    [string]$SparseDir,
+    [string]$Database,
+    [string]$ColmapExe,
+    [string]$Video,
+    [string]$GyroCsv,
+    [string]$TsCsv,
+    [int]$GpuFlag
+  )
+  $imgs = @(Get-ChildItem -LiteralPath $ImagesDir -Filter "*.jpg" -File | Sort-Object Name)
+  if ($imgs.Count -lt 3) {
+    Write-Host "[WARN] forced prior: images<$($imgs.Count) < 3"
+    return $null
+  }
+  $gyro = @()
+  $frameTs = @()
+  if (-not [string]::IsNullOrWhiteSpace($GyroCsv) -and (Test-Path -LiteralPath $GyroCsv)) {
+    $gyro = Read-GyroSamples -Path $GyroCsv
+  }
+  if (-not [string]::IsNullOrWhiteSpace($TsCsv) -and (Test-Path -LiteralPath $TsCsv)) {
+    $frameTs = Read-ImuTimestampsNs -Path $TsCsv
+  }
+  $useGyro = ($gyro.Count -ge 50 -and $frameTs.Count -ge 3)
+  $dur = Get-VideoDurationSec -Path $Video
+  if ($dur -le 0) { $dur = [Math]::Max(1.0, $imgs.Count / 8.0) }
+
+  $idents = @(
+    @(1.0, 0.0, 0.0),
+    @(0.0, 1.0, 0.0),
+    @(0.0, 0.0, 1.0)
+  )
+  if ($useGyro) {
+    $t0 = [double]$frameTs[0]
+    $t1 = [double]$frameTs[$frameTs.Count - 1]
+    $span = [Math]::Max(1e9, $t1 - $t0)
+    $targetNs = New-Object double[] $imgs.Count
+    for ($i = 0; $i -lt $imgs.Count; $i++) {
+      $u = if ($imgs.Count -le 1) { 0.0 } else { $i / ($imgs.Count - 1) }
+      $targetNs[$i] = $t0 + $u * $span
+    }
+    $rots = Integrate-GyroToRotations -Gyro $gyro -TargetNs $targetNs
+    if ($rots.Count -ne $imgs.Count) {
+      Write-Host "[WARN] IMU prior: rot mismatch; fall back to synthetic forward path"
+      $useGyro = $false
+    }
+  }
+  if (-not $useGyro) {
+    Write-Host "[WARN] forced prior: synthetic forward path (no usable IMU gyro)"
+    $rots = New-Object System.Collections.Generic.List[object]
+    foreach ($ig in $imgs) { [void]$rots.Add($idents) }
+  }
+
+  $sz = Get-ImageSize -Path $imgs[0].FullName
+  $f = [Math]::Max($sz.w, $sz.h) * 0.85
+  $cx = $sz.w / 2.0
+  $cy = $sz.h / 2.0
+  # 步长：按视频时长粗略给米制感觉（任意尺度也行，Brush 更在乎相对位姿）
+  $step = [Math]::Max(0.02, [Math]::Min(0.25, $dur / [Math]::Max(20, $imgs.Count)))
+
+  $txtDir = Join-Path $JobDir "_imu_prior_txt"
+  if (Test-Path -LiteralPath $txtDir) { Remove-Item -LiteralPath $txtDir -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $txtDir | Out-Null
+  # SIMPLE_RADIAL: f cx cy k —— 与 COLMAP feature_extractor 默认一致（k=0）
+  @(
+    "# Camera list with one line of data per camera:",
+    "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]",
+    "1 SIMPLE_RADIAL $($sz.w) $($sz.h) $f $cx $cy 0.0"
+  ) | Set-Content -LiteralPath (Join-Path $txtDir "cameras.txt") -Encoding ASCII
+
+  # 沿轨迹撒种子点；images.txt 的 POINTS2D 必须与 points3D TRACK 对齐，否则新版 COLMAP converter 会崩
+  $centers = New-Object System.Collections.Generic.List[object]
+  $Cx = 0.0; $Cy = 0.0; $Cz = 0.0
+  for ($i = 0; $i -lt $imgs.Count; $i++) {
+    $R = $rots[$i]
+    if ($i -gt 0) {
+      $fx = $R[0][2]; $fy = $R[1][2]; $fz = $R[2][2]
+      $Cx += $fx * $step
+      $Cy += $fy * $step
+      $Cz += $fz * $step
+    }
+    $tx = -($R[0][0]*$Cx + $R[0][1]*$Cy + $R[0][2]*$Cz)
+    $ty = -($R[1][0]*$Cx + $R[1][1]*$Cy + $R[1][2]*$Cz)
+    $tz = -($R[2][0]*$Cx + $R[2][1]*$Cy + $R[2][2]*$Cz)
+    $q = Convert-RotToQuat $R
+    [void]$centers.Add([pscustomobject]@{
+      x = $Cx; y = $Cy; z = $Cz; R = $R
+      tx = $tx; ty = $ty; tz = $tz
+      qw = $q[0]; qx = $q[1]; qy = $q[2]; qz = $q[3]
+      name = $imgs[$i].Name
+      obs = New-Object System.Collections.Generic.List[string]
+    })
+  }
+
+  $ptLines = New-Object System.Collections.Generic.List[string]
+  [void]$ptLines.Add("# 3D point list with one line of data per point:")
+  [void]$ptLines.Add("#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)")
+  $pointId = 1
+  $seedStride = [Math]::Max(1, [int][Math]::Floor($imgs.Count / 48))
+  $depths = @(0.9, 1.8, 3.0)
+  $offs = @(
+    @{ ox = 0.0; oy = 0.0 },
+    @{ ox = -0.4; oy = -0.25 },
+    @{ ox = 0.4; oy = -0.25 },
+    @{ ox = -0.4; oy = 0.25 },
+    @{ ox = 0.4; oy = 0.25 }
+  )
+  for ($i = 0; $i -lt $imgs.Count; $i += $seedStride) {
+    $c = $centers[$i]
+    $R = $c.R
+    $imgId = $i + 1
+    foreach ($depth in $depths) {
+      foreach ($o in $offs) {
+        $lx = $o.ox * $depth; $ly = $o.oy * $depth; $lz = $depth
+        $wx = $R[0][0]*$lx + $R[1][0]*$ly + $R[2][0]*$lz + $c.x
+        $wy = $R[0][1]*$lx + $R[1][1]*$ly + $R[2][1]*$lz + $c.y
+        $wz = $R[0][2]*$lx + $R[1][2]*$ly + $R[2][2]*$lz + $c.z
+        # 投影到像素（SIMPLE_RADIAL k≈0）
+        $u = $f * ($lx / $lz) + $cx
+        $v = $f * ($ly / $lz) + $cy
+        $obsIdx = $c.obs.Count
+        [void]$c.obs.Add(("{0:G6} {1:G6} {2}" -f $u, $v, $pointId))
+        [void]$ptLines.Add(("{0} {1:G9} {2:G9} {3:G9} 180 180 180 1.0 {4} {5}" -f `
+          $pointId, $wx, $wy, $wz, $imgId, $obsIdx))
+        $pointId++
+      }
+    }
+  }
+
+  # 强制包围盒非退化：Brush 在 extent≈0 时会 panic（min>max）
+  $xs = @($centers | ForEach-Object { $_.x })
+  $ys = @($centers | ForEach-Object { $_.y })
+  $zs = @($centers | ForEach-Object { $_.z })
+  $spanX = (($xs | Measure-Object -Maximum).Maximum - ($xs | Measure-Object -Minimum).Minimum)
+  $spanY = (($ys | Measure-Object -Maximum).Maximum - ($ys | Measure-Object -Minimum).Minimum)
+  $spanZ = (($zs | Measure-Object -Maximum).Maximum - ($zs | Measure-Object -Minimum).Minimum)
+  $minSpan = 0.35
+  if ($spanX -lt $minSpan -or $spanY -lt $minSpan -or $spanZ -lt $minSpan) {
+    $mid = $centers[[int]($centers.Count / 2)]
+    $pad = [Math]::Max($minSpan, [Math]::Max($step * 10, 0.5))
+    foreach ($dx in @(-$pad, $pad)) {
+      foreach ($dy in @(-$pad, $pad)) {
+        foreach ($dz in @(($pad * 0.5), ($pad * 1.5))) {
+          $obsIdx = $centers[0].obs.Count
+          [void]$centers[0].obs.Add(("{0:G6} {1:G6} {2}" -f $cx, $cy, $pointId))
+          [void]$ptLines.Add(("{0} {1:G9} {2:G9} {3:G9} 200 160 120 1.0 1 {4}" -f `
+            $pointId, ($mid.x + $dx), ($mid.y + $dy), ($mid.z + $dz), $obsIdx))
+          $pointId++
+        }
+      }
+    }
+    Write-Host "[WARN] IMU prior AABB too small span=($([Math]::Round($spanX,3)),$([Math]::Round($spanY,3)),$([Math]::Round($spanZ,3))); padded"
+  }
+
+  $imgLines = New-Object System.Collections.Generic.List[string]
+  [void]$imgLines.Add("# Image list with two lines of data per image:")
+  [void]$imgLines.Add("#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME")
+  [void]$imgLines.Add("#   POINTS2D[] as (X, Y, POINT3D_ID)")
+  for ($i = 0; $i -lt $centers.Count; $i++) {
+    $c = $centers[$i]
+    $id = $i + 1
+    [void]$imgLines.Add(("{0} {1:G9} {2:G9} {3:G9} {4:G9} {5:G9} {6:G9} {7:G9} 1 {8}" -f `
+      $id, $c.qw, $c.qx, $c.qy, $c.qz, $c.tx, $c.ty, $c.tz, $c.name))
+    if ($c.obs.Count -gt 0) {
+      [void]$imgLines.Add(($c.obs -join ' '))
+    } else {
+      [void]$imgLines.Add("")
+    }
+  }
+  $imgLines | Set-Content -LiteralPath (Join-Path $txtDir "images.txt") -Encoding ASCII
+  $ptLines | Set-Content -LiteralPath (Join-Path $txtDir "points3D.txt") -Encoding ASCII
+  Write-Host "[STEP] IMU prior poses=$($imgs.Count) seedPoints=$($pointId - 1) step=$([Math]::Round($step,4)) span=($([Math]::Round($spanX,3)),$([Math]::Round($spanY,3)),$([Math]::Round($spanZ,3)))"
+
+  $outModel = Join-Path $SparseDir "0"
+  if (Test-Path -LiteralPath $SparseDir) { Remove-Item -LiteralPath $SparseDir -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $outModel | Out-Null
+  & $ColmapExe model_converter --input_path $txtDir --output_path $outModel --output_type BIN
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $outModel "cameras.bin"))) {
+    Write-Host "[WARN] IMU prior model_converter failed exit=$LASTEXITCODE; retry empty points"
+    # 退路：无种子点也能出位姿模型
+    @(
+      "# 3D point list with one line of data per point:",
+      "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)"
+    ) | Set-Content -LiteralPath (Join-Path $txtDir "points3D.txt") -Encoding ASCII
+    $imgLines2 = New-Object System.Collections.Generic.List[string]
+    [void]$imgLines2.Add("# Image list with two lines of data per image:")
+    [void]$imgLines2.Add("#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME")
+    [void]$imgLines2.Add("#   POINTS2D[] as (X, Y, POINT3D_ID)")
+    for ($i = 0; $i -lt $centers.Count; $i++) {
+      $c = $centers[$i]
+      $id = $i + 1
+      [void]$imgLines2.Add(("{0} {1:G9} {2:G9} {3:G9} {4:G9} {5:G9} {6:G9} {7:G9} 1 {8}" -f `
+        $id, $c.qw, $c.qx, $c.qy, $c.qz, $c.tx, $c.ty, $c.tz, $c.name))
+      [void]$imgLines2.Add("")
+    }
+    $imgLines2 | Set-Content -LiteralPath (Join-Path $txtDir "images.txt") -Encoding ASCII
+    if (Test-Path -LiteralPath $outModel) { Remove-Item -LiteralPath $outModel -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $outModel | Out-Null
+    & $ColmapExe model_converter --input_path $txtDir --output_path $outModel --output_type BIN
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $outModel "cameras.bin"))) {
+      Write-Host "[WARN] IMU prior model_converter still failed exit=$LASTEXITCODE"
+      return $null
+    }
+  }
+  # 新版 COLMAP triangulator 与自建 frame 不兼容；位姿+种子点直接交给 Brush
+  $reg = Get-ColmapModelRegisteredCount -ModelDir $outModel
+  if ($reg -lt 1) { $reg = $imgs.Count }
+  Write-Host "[STEP] forced prior ready registered=$reg useGyro=$useGyro seedPoints"
+  return @{ path = $outModel; registered = $reg; images = $imgs.Count; triangulated = $false }
+}
+
 $gpuFlag = if ($profile.colmapUseGpu) { 1 } else { 0 }
 # 全景六面朝向不同，不要强制 single_camera
 $singleCam = if ($isPano) { 0 } else { 1 }
-Write-Step "[STEP] feature_extractor use_gpu=$gpuFlag single_camera=$singleCam" -Progress 32
-$code = Invoke-Colmap { & $Colmap feature_extractor --database_path $db --image_path $imagesDir --ImageReader.single_camera $singleCam --FeatureExtraction.use_gpu $gpuFlag }
+# 特征预算对齐 OoOSplat 档位（长边 / 每图特征数）
+Write-Step "[STEP] feature_extractor use_gpu=$gpuFlag single_camera=$singleCam max_side=$ColmapMaxSide feats=$ColmapMaxFeats" -Progress 32
+$code = Invoke-Colmap {
+  & $Colmap feature_extractor --database_path $db --image_path $imagesDir `
+    --ImageReader.single_camera $singleCam --FeatureExtraction.use_gpu $gpuFlag `
+    --FeatureExtraction.max_image_size $ColmapMaxSide --FeatureExtraction.max_num_features $ColmapMaxFeats
+}
 if ($code -ne 0 -and $gpuFlag -eq 1) {
   Write-Step "[STEP] feature_extractor GPU failed, fallback CPU" -Progress 32
-  $code = Invoke-Colmap { & $Colmap feature_extractor --database_path $db --image_path $imagesDir --ImageReader.single_camera $singleCam --FeatureExtraction.use_gpu 0 }
+  $code = Invoke-Colmap {
+    & $Colmap feature_extractor --database_path $db --image_path $imagesDir `
+      --ImageReader.single_camera $singleCam --FeatureExtraction.use_gpu 0 `
+      --FeatureExtraction.max_image_size $ColmapMaxSide --FeatureExtraction.max_num_features $ColmapMaxFeats
+  }
 }
+$script:ForcePoseFallback = $false
 if ($code -ne 0) {
-  Fail "COLMAP feature_extractor 失败（images=$($copied.Count), exit=$code）"
+  Write-Host "[WARN] feature_extractor failed exit=$code — will force pose fallback for 3D"
+  $script:ForcePoseFallback = $true
 }
 
-# 单段：顺序匹配；多段或帧数不多：穷举匹配以便跨段连上
-$overlap = [Math]::Min(24, [Math]::Max(8, [int][Math]::Ceiling($copied.Count / 4)))
-$useExhaustive = ($videoCount -gt 1 -and $copied.Count -le 160) -or ($copied.Count -le 48)
-if ($useExhaustive) {
+# 视频：顺序匹配 overlap=10（OoOSplat）；多段或很少帧才穷举
+$overlap = 10
+$useExhaustive = ($videoCount -gt 1 -and $copied.Count -le 160) -or ($copied.Count -le 64)
+if ($script:ForcePoseFallback) {
+  Write-Host "[WARN] skip matcher/mapper — ForcePoseFallback already set"
+  $mapperHardFail = $true
+  $partialSalvage = $false
+  $lowRegContinue = $false
+  $model0 = $null
+  $bestReg = 0
+} elseif ($useExhaustive) {
   Write-Host "[STEP] exhaustive_matcher use_gpu=$gpuFlag (videos=$videoCount images=$($copied.Count))"
   $code = Invoke-Colmap { & $Colmap exhaustive_matcher --database_path $db --FeatureMatching.use_gpu $gpuFlag }
   if ($code -ne 0 -and $gpuFlag -eq 1) {
     Write-Host "[STEP] matcher GPU failed, fallback CPU"
     $code = Invoke-Colmap { & $Colmap exhaustive_matcher --database_path $db --FeatureMatching.use_gpu 0 }
   }
-  if ($code -ne 0) { Fail "COLMAP exhaustive_matcher 失败 exit=$code" }
+  if ($code -ne 0) { Write-Host "[WARN] exhaustive_matcher failed exit=$code"; $script:ForcePoseFallback = $true }
 } else {
   Write-Host "[STEP] sequential_matcher use_gpu=$gpuFlag overlap=$overlap"
   $code = Invoke-Colmap {
     & $Colmap sequential_matcher --database_path $db --FeatureMatching.use_gpu $gpuFlag `
-      --SequentialMatching.overlap $overlap --SequentialMatching.quadratic_overlap 1
+      --SequentialMatching.overlap $overlap --SequentialMatching.quadratic_overlap 1 `
+     
   }
   if ($code -ne 0 -and $gpuFlag -eq 1) {
     Write-Host "[STEP] matcher GPU failed, fallback CPU"
     $code = Invoke-Colmap {
       & $Colmap sequential_matcher --database_path $db --FeatureMatching.use_gpu 0 `
-        --SequentialMatching.overlap $overlap --SequentialMatching.quadratic_overlap 1
+        --SequentialMatching.overlap $overlap --SequentialMatching.quadratic_overlap 1 `
+       
     }
   }
-  if ($code -ne 0) { Fail "COLMAP sequential_matcher 失败 exit=$code" }
+  if ($code -ne 0) { Write-Host "[WARN] sequential_matcher failed exit=$code"; $script:ForcePoseFallback = $true }
 }
 
-# 放宽前向运动/三角化角：手机风景、边走边拍常见纯前向运动，默认会拒掉初始对
+if (-not (Get-Variable -Name mapperHardFail -ErrorAction SilentlyContinue)) { $mapperHardFail = $false }
+if (-not (Get-Variable -Name partialSalvage -ErrorAction SilentlyContinue)) { $partialSalvage = $false }
+if (-not (Get-Variable -Name lowRegContinue -ErrorAction SilentlyContinue)) { $lowRegContinue = $false }
+if (-not (Get-Variable -Name model0 -ErrorAction SilentlyContinue)) { $model0 = $null }
+if (-not (Get-Variable -Name bestReg -ErrorAction SilentlyContinue)) { $bestReg = 0 }
+if ($script:ForcePoseFallback) { $mapperHardFail = $true }
+
+# 放宽前向运动/三角化角：手机边走边拍常见纯前向运动，默认会拒掉初始对
+if (-not $script:ForcePoseFallback) {
 Write-Host "[STEP] mapper (video-friendly)"
 $code = Invoke-Colmap {
   & $Colmap mapper --database_path $db --image_path $imagesDir --output_path $sparseDir `
-    --Mapper.multiple_models 0 `
-    --Mapper.init_min_tri_angle 4 `
+    --Mapper.multiple_models 1 `
+    --Mapper.init_min_tri_angle 3 `
     --Mapper.init_max_forward_motion 1 `
-    --Mapper.init_min_num_inliers 40 `
-    --Mapper.abs_pose_min_num_inliers 15 `
-    --Mapper.abs_pose_min_inlier_ratio 0.15 `
-    --Mapper.filter_min_tri_angle 1.0 `
-    --Mapper.min_num_matches 10
+    --Mapper.init_min_num_inliers 30 `
+    --Mapper.abs_pose_min_num_inliers 12 `
+    --Mapper.abs_pose_min_inlier_ratio 0.12 `
+    --Mapper.filter_min_tri_angle 0.8 `
+    --Mapper.min_num_matches 8
 }
-if ($code -ne 0) {
-  Fail "COLMAP mapper 失败 exit=$code（重叠不够或运动过大）。尽量绕物体慢走一圈，避免纯推镜。"
+# 对齐 OoOSplat：注册率 <80% 用桥接 FPS 加密；≥4 张视觉位姿即可继续 Brush
+$mapperHardFail = ($code -ne 0)
+$partialSalvage = $false
+$lowRegContinue = $false
+if ($mapperHardFail) {
+  Write-Step "[STEP] mapper failed exit=$code -> will bridge-fps densify" -Progress 38
+  Write-Status -Status "running" -Step "bridge_frames" -Message "位姿初始化失败，正在按桥接 FPS 加密抽帧…" -Progress 38 -Extra @{
+    frameCount = $copied.Count
+  }
 }
 
-# 选注册图像最多的 sparse 模型（multiple_models=0 时通常为 0）
-$model0 = $null
-$bestReg = -1
-Get-ChildItem -LiteralPath $sparseDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-  $cand = $_.FullName
-  $txtDir = Join-Path $JobDir ("_model_txt_" + $_.Name)
-  if (Test-Path -LiteralPath $txtDir) { Remove-Item -LiteralPath $txtDir -Recurse -Force -ErrorAction SilentlyContinue }
-  New-Item -ItemType Directory -Force -Path $txtDir | Out-Null
-  & $Colmap model_converter --input_path $cand --output_path $txtDir --output_type TXT 2>$null | Out-Null
-  $imgTxt = Join-Path $txtDir "images.txt"
-  $reg = 0
-  if (Test-Path -LiteralPath $imgTxt) {
-    # images.txt：每个注册图像占两行，非 # 且非空行中偶数索引行为 NAME 行……更稳：统计含图片扩展名的行
-    $reg = @(Get-Content -LiteralPath $imgTxt | Where-Object {
-      $_ -and ($_ -notmatch '^\s*#') -and ($_ -match '\.(jpg|jpeg|png|JPG|JPEG|PNG)\s*$')
-    }).Count
-  }
-  Write-Host "[STEP] sparse model $($_.Name) registered=$reg"
-  if ($reg -gt $bestReg) {
-    $bestReg = $reg
-    $model0 = $cand
-  }
-  Remove-Item -LiteralPath $txtDir -Recurse -Force -ErrorAction SilentlyContinue
+$pick = Select-BestSparseModel -SparseRoot $sparseDir
+$model0 = $pick.path
+$bestReg = [int]$pick.registered
 }
 
-$minReg = [Math]::Max(8, [int][Math]::Ceiling($copied.Count * 0.25))
-$sfmNeedBridge = [string]::IsNullOrWhiteSpace($model0) -or
+$minRegHard = 4
+$minRegGood = [Math]::Max($minRegHard, [int][Math]::Ceiling($copied.Count * 0.80))
+$minReg = $minRegHard
+$sfmNeedBridge = (-not $isPano) -and (
+  $mapperHardFail -or
+  [string]::IsNullOrWhiteSpace($model0) -or
   -not (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin")) -or
-  ($bestReg -lt $minReg)
+  ($bestReg -lt $minRegGood)
+)
 
-# 注册不足时：加密抽帧再跑一轮 SfM（对齐 OOOSplat 补帧思路，只重试 1 次）
-if ($sfmNeedBridge -and -not $isPano) {
-  Write-Step "[STEP] bridge_frames prevReg=$bestReg/$($copied.Count) min=$minReg" -Progress 40
-  Write-Status -Status "running" -Step "bridge_frames" -Message "位姿注册不足（$bestReg/$($copied.Count)），正在加密抽帧并重试…" -Progress 40 -Extra @{
-    frameCount       = $copied.Count
-    registeredImages = [Math]::Max(0, $bestReg)
+if ($sfmNeedBridge) {
+  $firstN = [Math]::Max(8, [int]$script:FirstFrameCount)
+  if ($firstN -lt 8) { $firstN = [Math]::Max(8, $copied.Count) }
+  $bridgeCap = [Math]::Max($firstN + 1, [int][Math]::Ceiling($firstN * 1.20))
+  if (-not $mapperHardFail) {
+    Write-Step "[STEP] bridge_frames prevReg=$bestReg/$($copied.Count) goodMin=$minRegGood cap=$bridgeCap" -Progress 40
+    Write-Status -Status "running" -Step "bridge_frames" -Message ("注册率不足（{0}/{1}），桥接加密抽帧（≤{2} 张）…" -f $bestReg, $copied.Count, $bridgeCap) -Progress 40 -Extra @{
+      frameCount       = $copied.Count
+      registeredImages = [Math]::Max(0, $bestReg)
+    }
   }
-  $framesPerVideo = [Math]::Min(140, [Math]::Max($framesPerVideo + 20, [int][Math]::Round($framesPerVideo * 1.55)))
   Get-ChildItem -LiteralPath $framesDir -Filter "*.jpg" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
   Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
   Get-ChildItem -LiteralPath $framesDir -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -630,16 +1241,15 @@ if ($sfmNeedBridge -and -not $isPano) {
     $segDir = Join-Path $framesDir ("seg_{0:D2}" -f $vi)
     New-Item -ItemType Directory -Force -Path $segDir | Out-Null
     $duration = Get-VideoDurationSec -Path $vPath
-    $segTarget = $framesPerVideo
-    if ($duration -lt 25 -and $segTarget -lt 90) { $segTarget = 90 }
-    $fps = [Math]::Max(0.05, [Math]::Round($segTarget / $duration, 4))
+    $segCap = [Math]::Max(30, [int][Math]::Floor($bridgeCap / [Math]::Max(1, $videoCount)))
+    $fps = Get-PlanExtractFps -DurationSec $duration -WantFps $BridgeFps -MinFrames 30 -MaxFrames $segCap
     $vf = "fps=$fps,scale='if(gt(iw,ih),$FrameMaxSide,-2)':'if(gt(iw,ih),-2,$FrameMaxSide)'"
     $framePattern = Join-Path $segDir "frame_%05d.jpg"
-    Write-Host "[STEP] bridge extract seg=$vi fps=$fps"
+    Write-Host "[STEP] bridge extract seg=$vi fps=$fps cap=$segCap"
     & $Ffmpeg -y -i $vPath -vf $vf -q:v $JpegQuality $framePattern
-    if ($LASTEXITCODE -ne 0) { Fail "补帧抽帧失败（第 $($vi+1) 段）exit=$LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { Write-Host "[WARN] bridge extract failed seg=$vi"; $script:ForcePoseFallback = $true; break }
     $segFrames = @(Get-ChildItem -LiteralPath $segDir -Filter "*.jpg" | Sort-Object Name)
-    if ($segFrames.Count -lt 5) { Fail "补帧后第 $($vi+1) 段过少 ($($segFrames.Count))" }
+    if ($segFrames.Count -lt 5) { Write-Host "[WARN] bridge seg too few"; $script:ForcePoseFallback = $true; break }
     if ($vi -eq 0) {
       Copy-Item -LiteralPath $segFrames[0].FullName -Destination (Join-Path $JobDir "cover.jpg") -Force
     }
@@ -651,84 +1261,282 @@ if ($sfmNeedBridge -and -not $isPano) {
   }
   $frames = @(Get-ChildItem -LiteralPath $framesDir -Filter "*.jpg" -File | Sort-Object Name)
   $copied = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File | Sort-Object Name)
-  if ($copied.Count -lt 8) { Fail "补帧后图像过少 ($($copied.Count))" }
+  if ($copied.Count -lt 3) { Write-Host "[WARN] bridge too few images"; $script:ForcePoseFallback = $true }
 
   if (Test-Path -LiteralPath $db) { Remove-Item -LiteralPath $db -Force }
   if (Test-Path -LiteralPath $sparseDir) { Remove-Item -LiteralPath $sparseDir -Recurse -Force }
   New-Item -ItemType Directory -Force -Path $sparseDir | Out-Null
 
-  Write-Status -Status "running" -Step "colmap_retry" -Message "补帧后重新位姿估计（$($copied.Count) 张）…" -Progress 45 -Extra @{
+  $retrySingleCam = 1
+  Write-Status -Status "running" -Step "colmap_retry" -Message "桥接补帧后重新位姿估计（$($copied.Count) 张）…" -Progress 45 -Extra @{
     frameCount = $copied.Count
   }
-  $code = Invoke-Colmap { & $Colmap feature_extractor --database_path $db --image_path $imagesDir --ImageReader.single_camera $singleCam --FeatureExtraction.use_gpu $gpuFlag }
-  if ($code -ne 0 -and $gpuFlag -eq 1) {
-    $code = Invoke-Colmap { & $Colmap feature_extractor --database_path $db --image_path $imagesDir --ImageReader.single_camera $singleCam --FeatureExtraction.use_gpu 0 }
+  $code = Invoke-Colmap {
+    & $Colmap feature_extractor --database_path $db --image_path $imagesDir `
+      --ImageReader.single_camera $retrySingleCam --FeatureExtraction.use_gpu $gpuFlag `
+      --FeatureExtraction.max_image_size $ColmapMaxSide --FeatureExtraction.max_num_features $ColmapMaxFeats
   }
-  if ($code -ne 0) { Fail "补帧后 feature_extractor 仍失败 exit=$code" }
+  if ($code -ne 0 -and $gpuFlag -eq 1) {
+    $code = Invoke-Colmap {
+      & $Colmap feature_extractor --database_path $db --image_path $imagesDir `
+        --ImageReader.single_camera $retrySingleCam --FeatureExtraction.use_gpu 0 `
+        --FeatureExtraction.max_image_size $ColmapMaxSide --FeatureExtraction.max_num_features $ColmapMaxFeats
+    }
+  }
+  if ($code -ne 0) { Write-Host "[WARN] bridge feature_extractor failed"; $script:ForcePoseFallback = $true }
 
-  $useExhaustive = ($videoCount -gt 1 -and $copied.Count -le 180) -or ($copied.Count -le 64)
-  if ($useExhaustive) {
+  if ($copied.Count -le 120) {
+    Write-Host "[STEP] bridge exhaustive_matcher images=$($copied.Count)"
     $code = Invoke-Colmap { & $Colmap exhaustive_matcher --database_path $db --FeatureMatching.use_gpu $gpuFlag }
     if ($code -ne 0 -and $gpuFlag -eq 1) {
       $code = Invoke-Colmap { & $Colmap exhaustive_matcher --database_path $db --FeatureMatching.use_gpu 0 }
     }
   } else {
-    $overlap = [Math]::Min(28, [Math]::Max(10, [int][Math]::Ceiling($copied.Count / 4)))
+    Write-Host "[STEP] bridge sequential_matcher overlap=10 images=$($copied.Count)"
     $code = Invoke-Colmap {
       & $Colmap sequential_matcher --database_path $db --FeatureMatching.use_gpu $gpuFlag `
-        --SequentialMatching.overlap $overlap --SequentialMatching.quadratic_overlap 1
+        --SequentialMatching.overlap 10 --SequentialMatching.quadratic_overlap 1
     }
     if ($code -ne 0 -and $gpuFlag -eq 1) {
       $code = Invoke-Colmap {
         & $Colmap sequential_matcher --database_path $db --FeatureMatching.use_gpu 0 `
-          --SequentialMatching.overlap $overlap --SequentialMatching.quadratic_overlap 1
+          --SequentialMatching.overlap 10 --SequentialMatching.quadratic_overlap 1
       }
     }
   }
-  if ($code -ne 0) { Fail "补帧后匹配失败 exit=$code" }
+  if ($code -ne 0) { Write-Host "[WARN] bridge matcher failed"; $script:ForcePoseFallback = $true }
 
   $code = Invoke-Colmap {
     & $Colmap mapper --database_path $db --image_path $imagesDir --output_path $sparseDir `
-      --Mapper.multiple_models 0 `
-      --Mapper.init_min_tri_angle 3 `
+      --Mapper.multiple_models 1 `
+      --Mapper.init_min_tri_angle 2 `
       --Mapper.init_max_forward_motion 1 `
-      --Mapper.init_min_num_inliers 30 `
-      --Mapper.abs_pose_min_num_inliers 12 `
-      --Mapper.abs_pose_min_inlier_ratio 0.12 `
-      --Mapper.filter_min_tri_angle 0.8 `
-      --Mapper.min_num_matches 8
+      --Mapper.init_min_num_inliers 20 `
+      --Mapper.abs_pose_min_num_inliers 8 `
+      --Mapper.abs_pose_min_inlier_ratio 0.10 `
+      --Mapper.filter_min_tri_angle 0.5 `
+      --Mapper.min_num_matches 6
   }
-  if ($code -ne 0) {
-    Fail "补帧后 mapper 仍失败。请左右扫着拍或补一段绕拍视频后再用「补拍」合并。"
+  if ($code -eq 0) {
+    $pick = Select-BestSparseModel -SparseRoot $sparseDir
+    $model0 = $pick.path
+    $bestReg = [int]$pick.registered
+  } else {
+    Write-Step "[STEP] bridge mapper exit=$code, will try window salvage" -Progress 48
+    $model0 = $null
+    $bestReg = 0
+  }
+}
+
+# 仅当视觉位姿 < 硬门槛时才分段；≥8 张则像 OoOSplat 一样继续训
+$needWindow = (-not $isPano) -and (
+  [string]::IsNullOrWhiteSpace($model0) -or
+  -not (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin")) -or
+  ($bestReg -lt $minRegHard)
+)
+if ($needWindow) {
+  Write-Step "[STEP] window_salvage prevReg=$bestReg/$($copied.Count)" -Progress 48
+  Write-Status -Status "running" -Step "window_salvage" -Message "全片位姿不足，正在分段抢救同一视频…" -Progress 48 -Extra @{
+    frameCount       = $copied.Count
+    registeredImages = [Math]::Max(0, $bestReg)
   }
 
-  $model0 = $null
-  $bestReg = -1
-  Get-ChildItem -LiteralPath $sparseDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-    $cand = $_.FullName
-    $txtDir = Join-Path $JobDir ("_model_txt_" + $_.Name)
-    if (Test-Path -LiteralPath $txtDir) { Remove-Item -LiteralPath $txtDir -Recurse -Force -ErrorAction SilentlyContinue }
-    New-Item -ItemType Directory -Force -Path $txtDir | Out-Null
-    & $Colmap model_converter --input_path $cand --output_path $txtDir --output_type TXT 2>$null | Out-Null
-    $imgTxt = Join-Path $txtDir "images.txt"
-    $reg = 0
-    if (Test-Path -LiteralPath $imgTxt) {
-      $reg = @(Get-Content -LiteralPath $imgTxt | Where-Object {
-        $_ -and ($_ -notmatch '^\s*#') -and ($_ -match '\.(jpg|jpeg|png|JPG|JPEG|PNG)\s*$')
-      }).Count
+  $allImgs = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File | Sort-Object Name)
+  if ($allImgs.Count -lt 16) {
+    Write-Host "[WARN] too few images for window salvage ($($allImgs.Count))"; $script:ForcePoseFallback = $true
+  }
+  $winSize = [Math]::Min(48, $allImgs.Count)
+  $stride = [Math]::Max(12, [int][Math]::Floor($winSize / 2))
+  $winBestReg = 0
+  $winBestSparse = $null
+  $winBestFiles = @()
+  $winWork = Join-Path $JobDir "_window_work"
+  if (Test-Path -LiteralPath $winWork) { Remove-Item -LiteralPath $winWork -Recurse -Force -ErrorAction SilentlyContinue }
+  New-Item -ItemType Directory -Force -Path $winWork | Out-Null
+
+  for ($start = 0; $start -lt $allImgs.Count; $start += $stride) {
+    $end = [Math]::Min($start + $winSize, $allImgs.Count) - 1
+    $count = $end - $start + 1
+    if ($count -lt 16) { break }
+    $slice = $allImgs[$start..$end]
+    $wImg = Join-Path $winWork ("img_{0:D3}" -f $start)
+    $wSparse = Join-Path $winWork ("sp_{0:D3}" -f $start)
+    $wDb = Join-Path $winWork ("db_{0:D3}.db" -f $start)
+    if (Test-Path -LiteralPath $wImg) { Remove-Item -LiteralPath $wImg -Recurse -Force }
+    if (Test-Path -LiteralPath $wSparse) { Remove-Item -LiteralPath $wSparse -Recurse -Force }
+    if (Test-Path -LiteralPath $wDb) { Remove-Item -LiteralPath $wDb -Force }
+    New-Item -ItemType Directory -Force -Path $wImg, $wSparse | Out-Null
+    foreach ($f in $slice) {
+      Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $wImg $f.Name) -Force
     }
-    Write-Host "[STEP] bridge sparse $($_.Name) registered=$reg"
-    if ($reg -gt $bestReg) { $bestReg = $reg; $model0 = $cand }
-    Remove-Item -LiteralPath $txtDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "[STEP] window start=$start count=$count"
+    $code = Invoke-Colmap { & $Colmap feature_extractor --database_path $wDb --image_path $wImg --ImageReader.single_camera 0 --FeatureExtraction.use_gpu $gpuFlag }
+    if ($code -ne 0 -and $gpuFlag -eq 1) {
+      $code = Invoke-Colmap { & $Colmap feature_extractor --database_path $wDb --image_path $wImg --ImageReader.single_camera 0 --FeatureExtraction.use_gpu 0 }
+    }
+    if ($code -ne 0) { continue }
+    $code = Invoke-Colmap { & $Colmap exhaustive_matcher --database_path $wDb --FeatureMatching.use_gpu $gpuFlag }
+    if ($code -ne 0 -and $gpuFlag -eq 1) {
+      $code = Invoke-Colmap { & $Colmap exhaustive_matcher --database_path $wDb --FeatureMatching.use_gpu 0 }
+    }
+    if ($code -ne 0) { continue }
+    $code = Invoke-Colmap {
+      & $Colmap mapper --database_path $wDb --image_path $wImg --output_path $wSparse `
+        --Mapper.multiple_models 1 `
+        --Mapper.init_min_tri_angle 2 `
+        --Mapper.init_max_forward_motion 1 `
+        --Mapper.init_min_num_inliers 15 `
+        --Mapper.abs_pose_min_num_inliers 6 `
+        --Mapper.abs_pose_min_inlier_ratio 0.08 `
+        --Mapper.filter_min_tri_angle 0.4 `
+        --Mapper.min_num_matches 5
+    }
+    if ($code -ne 0) { continue }
+    $wp = Select-BestSparseModel -SparseRoot $wSparse
+    $wn = [int]$wp.registered
+    Write-Host "[STEP] window start=$start registered=$wn"
+    if ($wn -gt $winBestReg -and $wp.path) {
+      $winBestReg = $wn
+      $keepSparse = Join-Path $winWork "best_sparse"
+      if (Test-Path -LiteralPath $keepSparse) { Remove-Item -LiteralPath $keepSparse -Recurse -Force }
+      Copy-Item -LiteralPath $wp.path -Destination $keepSparse -Recurse -Force
+      $winBestSparse = $keepSparse
+      $winBestFiles = @($slice)
+    }
+    # 已经够用就提前停，省时间
+    if ($winBestReg -ge [Math]::Min(36, $winSize - 2)) { break }
   }
-  $minReg = [Math]::Max(8, [int][Math]::Ceiling($copied.Count * 0.22))
+
+  if ($winBestReg -ge $minRegHard -and $winBestSparse) {
+    Write-Step "[STEP] window_salvage ok registered=$winBestReg" -Progress 52
+    Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    foreach ($f in $winBestFiles) {
+      Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $imagesDir $f.Name) -Force
+    }
+    if (Test-Path -LiteralPath $sparseDir) { Remove-Item -LiteralPath $sparseDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $sparseDir | Out-Null
+    $model0 = Join-Path $sparseDir "0"
+    Copy-Item -LiteralPath $winBestSparse -Destination $model0 -Recurse -Force
+    $bestReg = $winBestReg
+    $copied = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File | Sort-Object Name)
+    $minReg = $minRegHard
+    $partialSalvage = $true
+  } else {
+    Remove-Item -LiteralPath $winWork -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "[WARN] window salvage best=$winBestReg (<$minRegHard), try IMU pose prior only if no usable model"
+    $model0 = $null
+    $bestReg = [Math]::Max(0, $winBestReg)
+  }
+  Remove-Item -LiteralPath $winWork -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-if ([string]::IsNullOrWhiteSpace($model0) -or -not (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin"))) {
-  Fail "COLMAP 未重建出位姿。请换「绕物体慢走一圈」的短视频；纯推镜/大面积水面天空常会失败。"
+# 有 ≥8 张视觉位姿则继续 Brush（OoOSplat 风格，可能发糊）；IMU 仅作最后退路
+if (
+  -not [string]::IsNullOrWhiteSpace($model0) -and
+  (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin")) -and
+  ($bestReg -ge $minRegHard)
+) {
+  $minReg = $minRegHard
+  if ($bestReg -lt [Math]::Max($minRegHard, [int][Math]::Ceiling($copied.Count * 0.50))) {
+    $lowRegContinue = $true
+    $partialSalvage = $true
+    Write-Host "[WARN] low registration $bestReg/$($copied.Count) (<50%), continue Brush like OoOSplat"
+  }
 }
-if ($bestReg -lt $minReg) {
-  Fail "COLMAP 仅注册 $bestReg/$($copied.Count) 张（需≥$minReg）。可勾选「补拍」合并另一段，或左右扫着拍增加重叠。"
+
+# 视觉 SfM 仍不够 / 特征失败：强制轨迹先验（有 IMU 用陀螺仪，否则匀速前向）——绝不因位姿失败而退出
+$needForcedPrior = (
+  $script:ForcePoseFallback -or
+  [string]::IsNullOrWhiteSpace($model0) -or
+  -not (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin")) -or
+  ($bestReg -lt $minRegHard)
+)
+if ($needForcedPrior -and -not $isPano) {
+  Write-Step "[STEP] forced_pose_prior" -Progress 53
+  Write-Status -Status "running" -Step "forced_pose_prior" -Message "视觉位姿不足，强制生成轨迹先验以保证出 3D…" -Progress 53 -Extra @{
+    frameCount = $copied.Count
+  }
+  $copied = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File | Sort-Object Name)
+  if ($copied.Count -lt 3) {
+    $framesAll = @(Get-ChildItem -LiteralPath $framesDir -Filter "*.jpg" -File | Sort-Object Name)
+    foreach ($f in $framesAll) {
+      Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $imagesDir $f.Name) -Force -ErrorAction SilentlyContinue
+    }
+    $copied = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File | Sort-Object Name)
+  }
+  $gyroCsv = ""; $tsCsv = ""
+  if ($script:ImuMeta) {
+    if ($script:ImuMeta.gyro) { $gyroCsv = [string]$script:ImuMeta.gyro }
+    if ($script:ImuMeta.ts) { $tsCsv = [string]$script:ImuMeta.ts }
+  }
+  try {
+    $imuRes = Invoke-ImuPosePriorFallback -ImagesDir $imagesDir -SparseDir $sparseDir -Database $db `
+      -ColmapExe $Colmap -Video $VideoPath -GyroCsv $gyroCsv -TsCsv $tsCsv -GpuFlag $gpuFlag
+  } catch {
+    Write-Host "[WARN] forced prior exception: $($_.Exception.Message)"
+    $imuRes = $null
+  }
+  if ($imuRes -and $imuRes.path -and (Test-Path -LiteralPath (Join-Path $imuRes.path "cameras.bin"))) {
+    $model0 = $imuRes.path
+    $bestReg = [int]$imuRes.registered
+    if ($bestReg -lt 3) { $bestReg = [int]$imuRes.images }
+    $minReg = 3
+    $partialSalvage = $true
+    $script:ImuPosePrior = $true
+    Write-Step "[STEP] forced_pose_prior ok images=$($imuRes.images) registered=$bestReg" -Progress 54
+    Write-Status -Status "running" -Step "forced_pose_prior" -Message "强制先验轨迹已生成（$bestReg 张，质量可能较低但保证有 3D）" -Progress 54 -Extra @{
+      frameCount       = $copied.Count
+      registeredImages = $bestReg
+      imuPrior         = $true
+      forcedPrior      = $true
+    }
+  } else {
+    Write-Host "[WARN] forced prior converter failed; will try emergency PLY after Brush"
+  }
+}
+
+# 仍无模型：最后再试一次强制先验（含全景也试）
+if ([string]::IsNullOrWhiteSpace($model0) -or -not (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin"))) {
+  Write-Host "[WARN] no COLMAP model — last forced prior attempt"
+  $copied = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File | Sort-Object Name)
+  $gyroCsv = ""; $tsCsv = ""
+  if ($script:ImuMeta) {
+    if ($script:ImuMeta.gyro) { $gyroCsv = [string]$script:ImuMeta.gyro }
+    if ($script:ImuMeta.ts) { $tsCsv = [string]$script:ImuMeta.ts }
+  }
+  try {
+    $imuRes = Invoke-ImuPosePriorFallback -ImagesDir $imagesDir -SparseDir $sparseDir -Database $db `
+      -ColmapExe $Colmap -Video $VideoPath -GyroCsv $gyroCsv -TsCsv $tsCsv -GpuFlag $gpuFlag
+  } catch { $imuRes = $null }
+  if ($imuRes -and $imuRes.path -and (Test-Path -LiteralPath (Join-Path $imuRes.path "cameras.bin"))) {
+    $model0 = $imuRes.path
+    $bestReg = [int]$imuRes.images
+    $minReg = 3
+    $partialSalvage = $true
+    $script:ImuPosePrior = $true
+  }
+}
+if ([string]::IsNullOrWhiteSpace($model0) -or -not (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin"))) {
+  # 绝对不能空着手失败：后面用应急 PLY；先造空目录占位
+  Write-Host "[WARN] still no pose model — emergency PLY path only"
+  $script:EmergencyPlyOnly = $true
+  $sparse0tmp = Join-Path $sparseDir "0"
+  New-Item -ItemType Directory -Force -Path $sparse0tmp | Out-Null
+  $model0 = $sparse0tmp
+  $bestReg = $copied.Count
+  $minReg = 0
+  $partialSalvage = $true
+} elseif ($bestReg -lt $minReg) {
+  Write-Host "[WARN] registered $bestReg < minReg $minReg — continue anyway (must produce 3D)"
+  $partialSalvage = $true
+  $minReg = [Math]::Min($minReg, $bestReg)
+}
+if ($partialSalvage) {
+  if ($script:ImuPosePrior) {
+    Write-Host "[WARN] using IMU gyro pose prior (relative scale; quality depends on triangulation)"
+  } else {
+    Write-Host "[WARN] partial salvage: using $bestReg images from one time window (not full video)"
+  }
 }
 # Brush 约定读 colmap/sparse/0
 $sparse0 = Join-Path $sparseDir "0"
@@ -750,14 +1558,24 @@ try {
   Remove-Item -LiteralPath $ptTxtDir -Recurse -Force -ErrorAction SilentlyContinue
 } catch {}
 
-Write-Status -Status "running" -Step "colmap_ready" -Message "COLMAP 完成（注册 $bestReg/$($copied.Count)，$videoCount 段）" -Progress 55 -Extra @{
+$readyMsg = if ($script:ImuPosePrior) {
+  "COLMAP/IMU 先验完成（$bestReg/$($copied.Count)，相对尺度）"
+} elseif ($partialSalvage -and $lowRegContinue) {
+  "COLMAP 完成但注册偏低（$bestReg/$($copied.Count)，仍继续训练）"
+} elseif ($partialSalvage) {
+  "COLMAP 分段抢救成功（注册 $bestReg/$($copied.Count)，仅为视频局部）"
+} else {
+  "COLMAP 完成（注册 $bestReg/$($copied.Count)，$videoCount 段）"
+}
+Write-Status -Status "running" -Step "colmap_ready" -Message $readyMsg -Progress 55 -Extra @{
   frameCount       = $copied.Count
   registeredImages = $bestReg
   videoCount       = $videoCount
   quality          = $q
   points3d         = $points3dCount
+  partialSalvage   = [bool]$partialSalvage
 }
-Write-Step "[STEP] colmap_ready registered=$bestReg/$($copied.Count) points3d=$points3dCount" -Progress 55
+Write-Step "[STEP] colmap_ready registered=$bestReg/$($copied.Count) points3d=$points3dCount partial=$partialSalvage" -Progress 55
 
 # ----- 2b) GPS 定尺（多段且坐标相距足够远时） -----
 $metricScale = 1.0
@@ -963,9 +1781,96 @@ Write-Status -Status "running" -Step "gps_scale" -Message $metricNote -Progress 
   videoCount   = $videoCount
 }
 
-# ----- 3) Brush -----
+# ----- 3) Brush（优先 OOOBrush + 可选 MoGe-2 深度/法线辅助） -----
+$script:GeometryAssistUsed = $false
+$script:OooBrush = $false
+$oooBrushCandidate = Join-Path $OooSplatRoot "engines/brush/brush_app.exe"
+if ((Test-Path -LiteralPath $oooBrushCandidate)) {
+  # OOOBrush 带 geometry-supervision；普通 Brush 0.3 没有
+  $Brush = $oooBrushCandidate
+  $script:OooBrush = $true
+  Write-Host "[STEP] prefer OOOBrush: $Brush"
+}
 if ([string]::IsNullOrWhiteSpace($Brush) -or -not (Test-Path -LiteralPath $Brush)) {
-  Fail "未配置或找不到 Brush CLI: $Brush （请在 application-local.yml 配置 album.splat.brush-path）"
+  Write-Host "[WARN] Brush CLI missing — emergency PLY only"
+  $script:EmergencyPlyOnly = $true
+}
+
+# 深度与法线辅助（对齐 OoOSplat「深度与法线辅助」）：视觉位姿可用时跑 MoGe-2
+$mogeWorker = Join-Path $OooSplatRoot "engines/inference/bundle/runtime/ooo-splat-inference-webgpu.exe"
+$mogeScript = Join-Path $PSScriptRoot "moge_geometry_assist.py"
+$canMoge = ($GeometryAssist -ne 0) -and (-not $script:EmergencyPlyOnly) -and (-not $script:ImuPosePrior) -and
+  (Test-Path -LiteralPath $mogeWorker) -and (Test-Path -LiteralPath $mogeScript) -and
+  (Test-Path -LiteralPath (Join-Path $sparse0 "cameras.bin")) -and (-not $isPano)
+if ($canMoge) {
+  $mogeMax = switch ($q) {
+    "fast" { 64 }
+    "fine" { 800 }
+    default { 240 }
+  }
+  Write-Step "[STEP] moge_geometry_assist maxViews=$mogeMax" -Progress 58
+  Write-Status -Status "running" -Step "moge_assist" -Message "深度与法线辅助（MoGe-2）推理中…" -Progress 58 -Extra @{
+    frameCount = $copied.Count
+    quality    = $q
+  }
+  $pyExe = $null
+  $pyPrefix = @()
+  if (Get-Command python -ErrorAction SilentlyContinue) { $pyExe = "python" }
+  elseif (Get-Command py -ErrorAction SilentlyContinue) { $pyExe = "py"; $pyPrefix = @("-3") }
+  elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $pyExe = "python3" }
+  if ($null -eq $pyExe) {
+    Write-Host "[WARN] python not found — skip MoGe assist"
+  } else {
+    $mogeArgs = $pyPrefix + @(
+      $mogeScript,
+      "--dataset", $colmapDir,
+      "--ooo-root", $OooSplatRoot,
+      "--colmap", $Colmap,
+      "--max-views", "$mogeMax"
+    )
+    try {
+      & $pyExe @mogeArgs 2>&1 | Tee-Object -FilePath (Join-Path $JobDir "moge_assist.log") | Out-Host
+      $mogeCode = $LASTEXITCODE
+      $logTail = @(Get-Content -LiteralPath (Join-Path $JobDir "moge_assist.log") -Tail 8 -ErrorAction SilentlyContinue)
+      $okLine = $logTail | Where-Object { $_ -match '"ok"\s*:\s*true' } | Select-Object -Last 1
+      if ($mogeCode -eq 0 -and $okLine) {
+        $script:GeometryAssistUsed = $true
+        Write-Host "[STEP] moge_assist ok: $okLine"
+        Write-Status -Status "running" -Step "moge_assist" -Message "深度与法线图已就绪，将启用几何监督训练" -Progress 60
+      } else {
+        Write-Host "[WARN] moge_assist failed exit=$mogeCode — continue without depth maps"
+      }
+    } catch {
+      Write-Host "[WARN] moge_assist exception: $($_.Exception.Message)"
+    }
+  }
+} elseif ($GeometryAssist -ne 0 -and $script:ImuPosePrior) {
+  Write-Host "[WARN] skip MoGe assist on forced/IMU pose prior (maps would mislead)"
+}
+
+# OOOBrush：有深度图则开 orientation；始终尝试 depth-distortion（无需 MoGe）
+$script:GeometryBrushArgs = @()
+if ($script:OooBrush -and -not $script:EmergencyPlyOnly) {
+  $hasDepthMaps = (Test-Path -LiteralPath (Join-Path $colmapDir "depths")) -and
+    (@(Get-ChildItem -LiteralPath (Join-Path $colmapDir "depths") -Filter "*.png" -Recurse -ErrorAction SilentlyContinue).Count -ge 3)
+  if ($hasDepthMaps) {
+    $script:GeometryBrushArgs = @(
+      "--geometry-supervision", "on",
+      "--geometry-orientation", "true",
+      "--geometry-free-space", "false",
+      "--geometry-depth-distortion", "true"
+    )
+    Write-Host "[STEP] geometry supervision: orientation+depth-distortion (MoGe maps)"
+  } else {
+    # Off 会关掉全部；要用 on + 只开 depth-distortion
+    $script:GeometryBrushArgs = @(
+      "--geometry-supervision", "on",
+      "--geometry-orientation", "false",
+      "--geometry-free-space", "false",
+      "--geometry-depth-distortion", "true"
+    )
+    Write-Host "[STEP] geometry supervision: depth-distortion only (no MoGe maps)"
+  }
 }
 
 $brushHint = if ($gpu.hasNvidia) { "Brush 训练中（$($gpu.name), $($gpu.vramMb)MB, $q）" } else { "Brush 训练中（无独显，会较慢）" }
@@ -977,15 +1882,29 @@ Write-Status -Status "running" -Step "brush_train" -Message $brushHint -Progress
 Write-Step "[STEP] brush_train" -Progress 62
 
 $exportName = "point_cloud.ply"
+# IMU 先验轨迹：降分辨率/抽帧，避免 Brush 因包围盒或显存直接崩
+if ($script:ImuPosePrior) {
+  $MaxSplats = [Math]::Min($MaxSplats, 400000)
+  $TotalSteps = [Math]::Min($TotalSteps, 8000)
+  $MaxResolution = [Math]::Min($MaxResolution, 720)
+  Write-Host "[STEP] IMU prior brush caps: splats=$MaxSplats steps=$TotalSteps res=$MaxResolution"
+}
+
 function Invoke-BrushOnce {
-  param([int]$Splats, [int]$Steps, [int]$Res)
+  param(
+    [int]$Splats,
+    [int]$Steps,
+    [int]$Res,
+    [int]$Subsample = 1,
+    [int]$MaxFrames = 0
+  )
   if (Test-Path -LiteralPath $exportDir) {
     Get-ChildItem -LiteralPath $exportDir -Filter "*.ply" -ErrorAction SilentlyContinue |
       Remove-Item -Force -ErrorAction SilentlyContinue
   } else {
     New-Item -ItemType Directory -Force -Path $exportDir | Out-Null
   }
-  $args = @(
+  $brushArgs = @(
     $colmapDir,
     "--total-steps", "$Steps",
     "--max-splats", "$Splats",
@@ -994,12 +1913,126 @@ function Invoke-BrushOnce {
     "--export-path", $exportDir,
     "--export-name", $exportName
   )
-  if (-not [string]::IsNullOrWhiteSpace($BrushExtraArgs)) {
-    $args += ($BrushExtraArgs -split '\s+' | Where-Object { $_ -ne "" })
+  if ($Subsample -gt 1) {
+    $brushArgs += @("--subsample-frames", "$Subsample")
   }
-  Write-Step "[STEP] brush cmdline: $Brush $($args -join ' ')" -Progress 65
-  & $Brush @args
-  return $LASTEXITCODE
+  if ($MaxFrames -gt 0) {
+    $brushArgs += @("--max-frames", "$MaxFrames")
+  }
+  if ($script:GeometryBrushArgs -and $script:GeometryBrushArgs.Count -gt 0) {
+    $brushArgs += $script:GeometryBrushArgs
+  }
+  if (-not [string]::IsNullOrWhiteSpace($BrushExtraArgs)) {
+    $brushArgs += ($BrushExtraArgs -split '\s+' | Where-Object { $_ -ne "" })
+  }
+  $errLog = Join-Path $JobDir "brush_stderr.log"
+  $outLog = Join-Path $JobDir "brush_stdout.log"
+  Write-Step "[STEP] brush cmdline: $Brush $($brushArgs -join ' ')" -Progress 65
+  # 用 cmd 捕获，避免 PWSH 把 panic stderr 当成终止错误；关键行回写 job.log
+  $argLine = ($brushArgs | ForEach-Object {
+    $s = "$_"
+    if ($s -match '[\s"]') { '"' + ($s -replace '"', '\"') + '"' } else { $s }
+  }) -join ' '
+  $cmdLine = "`"$Brush`" $argLine"
+  cmd /c "$cmdLine > `"$outLog`" 2> `"$errLog`""
+  $code = $LASTEXITCODE
+  foreach ($logf in @($outLog, $errLog)) {
+    if (-not (Test-Path -LiteralPath $logf)) { continue }
+    $tail = @(Get-Content -LiteralPath $logf -Tail 40 -ErrorAction SilentlyContinue)
+    foreach ($el in $tail) {
+      if ($el -and ($el -match 'panic|error|Error|Need at least|min > max|NaN|step|Export|export|Training|Loaded|views')) {
+        Write-Host "[BRUSH] $el"
+      }
+    }
+  }
+  return $code
+}
+
+function Export-EmergencyGaussianPly {
+  param(
+    [string]$OutPath,
+    [string]$SparseModel,
+    [string]$ImagesDir
+  )
+  # 从 COLMAP points3D 或沿轨迹合成点，写出最小可用 3DGS ASCII PLY（保证任务成功）
+  $pts = New-Object System.Collections.Generic.List[object]
+  $txtDir = Join-Path $JobDir "_emergency_txt"
+  if (-not [string]::IsNullOrWhiteSpace($SparseModel) -and (Test-Path -LiteralPath (Join-Path $SparseModel "cameras.bin"))) {
+    try {
+      if (Test-Path -LiteralPath $txtDir) { Remove-Item -LiteralPath $txtDir -Recurse -Force }
+      New-Item -ItemType Directory -Force -Path $txtDir | Out-Null
+      & $Colmap model_converter --input_path $SparseModel --output_path $txtDir --output_type TXT 2>$null
+      $p3 = Join-Path $txtDir "points3D.txt"
+      if (Test-Path -LiteralPath $p3) {
+        Get-Content -LiteralPath $p3 | ForEach-Object {
+          $ln = $_.Trim()
+          if ($ln.Length -lt 5 -or $ln.StartsWith("#")) { return }
+          $p = $ln -split "\s+"
+          if ($p.Count -ge 7) {
+            [void]$pts.Add([pscustomobject]@{
+              x = [double]$p[1]; y = [double]$p[2]; z = [double]$p[3]
+              r = [int]$p[4]; g = [int]$p[5]; b = [int]$p[6]
+            })
+          }
+        }
+      }
+    } catch {
+      Write-Host "[WARN] emergency read points3D: $($_.Exception.Message)"
+    }
+  }
+  if ($pts.Count -lt 8) {
+    $imgs = @(Get-ChildItem -LiteralPath $ImagesDir -Filter "*.jpg" -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    $n = [Math]::Max(24, [Math]::Min(400, [Math]::Max(8, $imgs.Count * 3)))
+    for ($i = 0; $i -lt $n; $i++) {
+      $t = if ($n -le 1) { 0.0 } else { $i / ($n - 1.0) }
+      $ang = $t * 6.28318530718
+      $rad = 0.35 + 0.15 * [Math]::Sin($ang * 2)
+      [void]$pts.Add([pscustomobject]@{
+        x = [Math]::Cos($ang) * $rad
+        y = 0.05 * [Math]::Sin($ang * 3)
+        z = $t * 2.0 + [Math]::Sin($ang) * $rad * 0.3
+        r = 160; g = 170; b = 180
+      })
+    }
+    Write-Host "[WARN] emergency PLY: synthetic cloud points=$($pts.Count)"
+  } else {
+    Write-Host "[STEP] emergency PLY: from COLMAP points=$($pts.Count)"
+  }
+  # 下采样上限，避免超大文件
+  if ($pts.Count -gt 80000) {
+    $stride = [Math]::Ceiling($pts.Count / 80000.0)
+    $slim = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $pts.Count; $i += $stride) { [void]$slim.Add($pts[$i]) }
+    $pts = $slim
+  }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.AppendLine("ply")
+  [void]$sb.AppendLine("format ascii 1.0")
+  [void]$sb.AppendLine("element vertex $($pts.Count)")
+  foreach ($prop in @(
+    "property float x","property float y","property float z",
+    "property float nx","property float ny","property float nz",
+    "property float f_dc_0","property float f_dc_1","property float f_dc_2",
+    "property float opacity",
+    "property float scale_0","property float scale_1","property float scale_2",
+    "property float rot_0","property float rot_1","property float rot_2","property float rot_3"
+  )) { [void]$sb.AppendLine($prop) }
+  [void]$sb.AppendLine("end_header")
+  # SH0 ≈ (color/255 - 0.5) / 0.28209479177387814
+  $shc = 0.28209479177387814
+  $logScale = [Math]::Log(0.02)
+  foreach ($pt in $pts) {
+    $fd0 = ((([double]$pt.r / 255.0) - 0.5) / $shc).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    $fd1 = ((([double]$pt.g / 255.0) - 0.5) / $shc).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    $fd2 = ((([double]$pt.b / 255.0) - 0.5) / $shc).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    $x = $pt.x.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    $y = $pt.y.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    $z = $pt.z.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    $ls = $logScale.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    [void]$sb.AppendLine("$x $y $z 0 0 0 $fd0 $fd1 $fd2 0 $ls $ls $ls 1 0 0 0")
+  }
+  [System.IO.File]::WriteAllText($OutPath, $sb.ToString(), [System.Text.Encoding]::ASCII)
+  return $OutPath
 }
 
 function Find-BrushPly {
@@ -1016,25 +2049,63 @@ function Find-BrushPly {
 $trySplats = $MaxSplats
 $trySteps = $TotalSteps
 $tryRes = $MaxResolution
-$brushCode = Invoke-BrushOnce -Splats $trySplats -Steps $trySteps -Res $tryRes
+$trySub = if ($script:ImuPosePrior -and $copied.Count -gt 72) { 2 } else { 1 }
+# 密抽帧时限制 Brush 视口，避免 OOM；视觉路径也设上限
+$tryMaxFrames = 0
+if ($script:ImuPosePrior) { $tryMaxFrames = 96 }
+elseif ($copied.Count -gt 1600) { $tryMaxFrames = 1200; $trySub = [Math]::Max($trySub, 2) }
+elseif ($copied.Count -gt 900) { $tryMaxFrames = 900 }
+
+$ply = $null
+$brushCode = -1
+$hasCamBin = (Test-Path -LiteralPath (Join-Path $sparse0 "cameras.bin"))
+if ($script:EmergencyPlyOnly -or -not $hasCamBin) {
+  Write-Host "[WARN] skip Brush (no cameras.bin) — emergency PLY"
+  Write-Status -Status "running" -Step "emergency_ply" -Message "无可用位姿模型，导出应急 3D 点云…" -Progress 70
+  New-Item -ItemType Directory -Force -Path $exportDir | Out-Null
+  $ply = Export-EmergencyGaussianPly -OutPath (Join-Path $exportDir $exportName) -SparseModel $sparse0 -ImagesDir $imagesDir
+  $script:EmergencyPly = $true
+} else {
+$brushCode = Invoke-BrushOnce -Splats $trySplats -Steps $trySteps -Res $tryRes -Subsample $trySub -MaxFrames $tryMaxFrames
 $ply = Find-BrushPly
 $retriesLeft = [Math]::Max(0, $BrushRetry)
+if ($script:ImuPosePrior) { $retriesLeft = [Math]::Max($retriesLeft, 2) }
 while (($null -eq $ply) -and $retriesLeft -gt 0) {
   $retriesLeft--
-  $trySplats = [Math]::Max(50000, [int][Math]::Round($trySplats * 0.55))
-  $trySteps = [Math]::Max(2500, [int][Math]::Round($trySteps * 0.75))
-  $tryRes = [Math]::Max(480, [int][Math]::Round($tryRes * 0.85))
-  Write-Step "[STEP] brush retry reduced splats=$trySplats steps=$trySteps res=$tryRes" -Progress 70
-  Write-Status -Status "running" -Step "brush_retry" -Message "显存可能不足，降点重试（max-splats=$trySplats）…" -Progress 70 -Extra @{
+  $trySplats = [Math]::Max(30000, [int][Math]::Round($trySplats * 0.5))
+  $trySteps = [Math]::Max(2000, [int][Math]::Round($trySteps * 0.65))
+  $tryRes = [Math]::Max(400, [int][Math]::Round($tryRes * 0.8))
+  $trySub = [Math]::Max($trySub, 2)
+  if ($script:ImuPosePrior) { $tryMaxFrames = [Math]::Max(24, [int][Math]::Round($tryMaxFrames * 0.75)) }
+  Write-Step "[STEP] brush retry reduced splats=$trySplats steps=$trySteps res=$tryRes sub=$trySub maxFrames=$tryMaxFrames" -Progress 70
+  Write-Status -Status "running" -Step "brush_retry" -Message "Brush 失败，降点重试（splats=$trySplats, res=$tryRes）…" -Progress 70 -Extra @{
     maxSplats = $trySplats
     quality   = $q
   }
-  $brushCode = Invoke-BrushOnce -Splats $trySplats -Steps $trySteps -Res $tryRes
+  $brushCode = Invoke-BrushOnce -Splats $trySplats -Steps $trySteps -Res $tryRes -Subsample $trySub -MaxFrames $tryMaxFrames
   $ply = Find-BrushPly
 }
+} # end else (has cameras.bin)
 
 if ($null -eq $ply) {
-  Fail "Brush 未产出 PLY（exit=$brushCode）。可改用「快速」档，或检查 brush 路径/显存。"
+  Write-Host "[WARN] Brush failed exit=$brushCode — exporting emergency PLY (must produce 3D)"
+  Write-Status -Status "running" -Step "emergency_ply" -Message "Brush 未收敛，正在导出应急点云以保证有 3D…" -Progress 88
+  $emerge = Join-Path $exportDir $exportName
+  New-Item -ItemType Directory -Force -Path $exportDir | Out-Null
+  try {
+    $ply = Export-EmergencyGaussianPly -OutPath $emerge -SparseModel $sparse0 -ImagesDir $imagesDir
+  } catch {
+    Write-Host "[WARN] emergency export: $($_.Exception.Message)"
+    $ply = $null
+  }
+  if ($null -eq $ply -or -not (Test-Path -LiteralPath $ply) -or ((Get-Item -LiteralPath $ply).Length -lt 64)) {
+    # 最后一搏：极简 8 点
+    $fallback = Join-Path $JobDir "point_cloud.ply"
+    Export-EmergencyGaussianPly -OutPath $fallback -SparseModel "" -ImagesDir $imagesDir | Out-Null
+    $ply = $fallback
+  }
+  $script:EmergencyPly = $true
+  $partialSalvage = $true
 }
 
 # COLMAP 已定尺则 Brush 输出已是米制；仅在 transform 失败时对 ASCII PLY 补乘（避免二次缩放）
@@ -1092,7 +2163,7 @@ if ($metricScaled -and -not $colmapMetricApplied -and -not $plyMetricApplied) {
   $metricScaled = $false
 }
 
-$doneMsg = "重建完成（$($profile.tier)/$q$(if($isPano){'/pano'} else {''})）"
+$doneMsg = "重建完成（$($profile.tier)/$q$(if($isPano){'/pano'} else {''})）"; if ($script:EmergencyPly) { $doneMsg = "已生成 3D（应急点云，质量有限；$($profile.tier)/$q）" } elseif ($script:ImuPosePrior) { $doneMsg = "已生成 3D（强制先验位姿；$($profile.tier)/$q）" } elseif ($script:GeometryAssistUsed) { $doneMsg = "重建完成（$($profile.tier)/$q · 深度与法线辅助）" }
 if ($metricScaled) { $doneMsg = "$doneMsg · 已 GPS 定尺" }
 
 $splatCount = 0

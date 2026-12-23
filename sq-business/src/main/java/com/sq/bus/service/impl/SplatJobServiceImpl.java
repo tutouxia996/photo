@@ -88,6 +88,10 @@ public class SplatJobServiceImpl implements ISplatJobService {
     private volatile Process currentProcess;
     private volatile Long currentPhotoId;
 
+    /** nvidia-smi 探测缓存（避免每次 status 都拉进程） */
+    private volatile GpuProbe cachedGpuProbe;
+    private volatile long cachedGpuProbeAtMs;
+
     private Semaphore semaphore() {
         if (semaphore == null) {
             synchronized (this) {
@@ -123,6 +127,7 @@ public class SplatJobServiceImpl implements ISplatJobService {
         if (photoId == null) {
             vo.setStatus(STATUS_NONE);
             vo.setMessage("缺少 photoId");
+            fillStreetCapability(vo);
             return vo;
         }
         Long sourceId = resolveSourceVideoId(photoId);
@@ -146,14 +151,23 @@ public class SplatJobServiceImpl implements ISplatJobService {
                 vo.setStep("done");
                 vo.setPlyReady(true);
                 vo.setMessage(albumPly != null ? "已写入相册" : "已有本地 PLY 产物");
+                fillImuFields(vo, sourceId);
+                fillStreetCapability(vo);
                 return vo;
             }
             vo.setStatus(STATUS_NONE);
             vo.setMessage("尚未开始重建");
+            fillImuFields(vo, sourceId);
+            if (Boolean.TRUE.equals(vo.getImuReady())) {
+                vo.setHint("已关联 IMU：开始重建时将按陀螺仪运动选帧");
+            }
+            fillStreetCapability(vo);
             return vo;
         }
         refreshFromStatusJson(job);
         SplatJobStatusVo out = toVo(job, vo.isEnabled());
+        fillImuFields(out, sourceId);
+        fillStreetCapability(out);
         if (albumPly != null) {
             out.setResultPhotoId(albumPly.getPhotoId());
         }
@@ -162,7 +176,7 @@ public class SplatJobServiceImpl implements ISplatJobService {
 
     @Override
     public SplatJobStatusVo start(Long photoId, String operator, String quality, String inputType,
-                                  java.util.List<Long> extraPhotoIds) {
+                                  java.util.List<Long> extraPhotoIds, String reconstructMode) {
         AlbumProperties.SplatConfig cfg = albumProperties.getSplat();
         if (cfg == null || !cfg.isEnabled()) {
             SplatJobStatusVo vo = status(photoId);
@@ -172,32 +186,61 @@ public class SplatJobServiceImpl implements ISplatJobService {
         }
         final String qualityNorm = normalizeQuality(quality);
         final String inputTypeNorm = normalizeInputType(inputType);
-        if (StringUtils.isEmpty(cfg.getPipelineScript())) {
-            SplatJobStatusVo vo = status(photoId);
-            vo.setStatus(STATUS_FAILED);
-            vo.setMessage("未配置 album.splat.pipeline-script（run_pipeline.ps1）");
-            return vo;
-        }
-        File script = new File(cfg.getPipelineScript());
-        if (!script.isFile()) {
-            SplatJobStatusVo vo = status(photoId);
-            vo.setStatus(STATUS_FAILED);
-            vo.setMessage("管线脚本不存在: " + cfg.getPipelineScript());
-            return vo;
-        }
-        if (StringUtils.isEmpty(cfg.getColmapPath()) || !new File(cfg.getColmapPath()).isFile()) {
-            SplatJobStatusVo vo = status(photoId);
-            vo.setStatus(STATUS_FAILED);
-            vo.setMessage("未安装 COLMAP 或路径不对，请放到: " + nullToEmpty(cfg.getColmapPath())
-                    + "（下载 colmap-x64-windows-nocuda.zip 解压到 D:/tools/COLMAP/）");
-            return vo;
-        }
-        if (StringUtils.isEmpty(cfg.getBrushPath()) || !new File(cfg.getBrushPath()).isFile()) {
-            SplatJobStatusVo vo = status(photoId);
-            vo.setStatus(STATUS_FAILED);
-            vo.setMessage("未安装 Brush 或路径不对，请放到: " + nullToEmpty(cfg.getBrushPath())
-                    + "（下载 brush-app Windows zip 解压到 D:/tools/brush/）");
-            return vo;
+        final String modeNorm = normalizeReconstructMode(reconstructMode);
+        final boolean streetMode = "street".equals(modeNorm);
+
+        File script;
+        if (streetMode) {
+            StreetCapability cap = evaluateStreetCapability(cfg);
+            if (!cap.available) {
+                SplatJobStatusVo vo = status(photoId);
+                vo.setStatus(STATUS_FAILED);
+                vo.setMessage(cap.reason);
+                fillStreetCapability(vo);
+                return vo;
+            }
+            script = resolveStreetPipelineScript(cfg);
+            if (script == null || !script.isFile()) {
+                SplatJobStatusVo vo = status(photoId);
+                vo.setStatus(STATUS_FAILED);
+                vo.setMessage("长街景脚本不存在。请配置 album.splat.street-pipeline-script，或放好 splat-worker/run_pipeline_street.ps1");
+                return vo;
+            }
+            if (StringUtils.isEmpty(cfg.getVggtRoot()) || !new File(cfg.getVggtRoot()).isDirectory()) {
+                SplatJobStatusVo vo = status(photoId);
+                vo.setStatus(STATUS_FAILED);
+                vo.setMessage("未配置或找不到 VGGT-Long++ 目录: " + nullToEmpty(cfg.getVggtRoot())
+                        + "（请 clone 到该路径并下载权重，见 splat-worker/README-street.md）");
+                return vo;
+            }
+        } else {
+            if (StringUtils.isEmpty(cfg.getPipelineScript())) {
+                SplatJobStatusVo vo = status(photoId);
+                vo.setStatus(STATUS_FAILED);
+                vo.setMessage("未配置 album.splat.pipeline-script（run_pipeline.ps1）");
+                return vo;
+            }
+            script = new File(cfg.getPipelineScript());
+            if (!script.isFile()) {
+                SplatJobStatusVo vo = status(photoId);
+                vo.setStatus(STATUS_FAILED);
+                vo.setMessage("管线脚本不存在: " + cfg.getPipelineScript());
+                return vo;
+            }
+            if (StringUtils.isEmpty(cfg.getColmapPath()) || !new File(cfg.getColmapPath()).isFile()) {
+                SplatJobStatusVo vo = status(photoId);
+                vo.setStatus(STATUS_FAILED);
+                vo.setMessage("未安装 COLMAP 或路径不对，请放到: " + nullToEmpty(cfg.getColmapPath())
+                        + "（下载 colmap-x64-windows-nocuda.zip 解压到 D:/tools/COLMAP/）");
+                return vo;
+            }
+            if (StringUtils.isEmpty(cfg.getBrushPath()) || !new File(cfg.getBrushPath()).isFile()) {
+                SplatJobStatusVo vo = status(photoId);
+                vo.setStatus(STATUS_FAILED);
+                vo.setMessage("未安装 Brush 或路径不对，请放到: " + nullToEmpty(cfg.getBrushPath())
+                        + "（下载 brush-app Windows zip 解压到 D:/tools/brush/）");
+                return vo;
+            }
         }
         String ffmpegCheck = StringUtils.isNotEmpty(albumProperties.getFfmpegPath())
                 ? albumProperties.getFfmpegPath()
@@ -279,9 +322,14 @@ public class SplatJobServiceImpl implements ISplatJobService {
         job.setAlbumId(photo.getAlbumId());
         job.setStatus(STATUS_PENDING);
         job.setStep("queued");
-        String queueMsg = extraVideos.isEmpty()
-                ? "已排队，等待本机 Worker"
-                : ("已排队（主视频 + " + extraVideos.size() + " 段补拍）");
+        String queueMsg;
+        if (streetMode) {
+            queueMsg = "已排队（长街景 / VGGT-Long++）";
+        } else if (extraVideos.isEmpty()) {
+            queueMsg = "已排队，等待本机 Worker";
+        } else {
+            queueMsg = "已排队（主视频 + " + extraVideos.size() + " 段补拍）";
+        }
         job.setMessage(queueMsg);
         job.setJobDir(jobDirPath);
         job.setPlyRel("point_cloud.ply");
@@ -292,11 +340,15 @@ public class SplatJobServiceImpl implements ISplatJobService {
         splatJobMapper.insert(job);
 
         final Long jobId = job.getJobId();
-        final java.util.List<File> extrasFinal = extraVideos;
-        final java.util.List<Long> extraIdsFinal = extraPhotoIds == null
+        final java.util.List<File> extrasFinal = streetMode
+                ? java.util.Collections.<File>emptyList()
+                : extraVideos;
+        final java.util.List<Long> extraIdsFinal = (streetMode || extraPhotoIds == null)
                 ? java.util.Collections.<Long>emptyList()
                 : new java.util.ArrayList<Long>(extraPhotoIds);
-        executor.execute(() -> runPipeline(jobId, sourceId, video, extrasFinal, extraIdsFinal, script, cfg, qualityNorm, inputTypeNorm));
+        final String modeFinal = modeNorm;
+        executor.execute(() -> runPipeline(jobId, sourceId, video, extrasFinal, extraIdsFinal, script, cfg,
+                qualityNorm, inputTypeNorm, modeFinal));
         return status(sourceId);
     }
 
@@ -498,6 +550,156 @@ public class SplatJobServiceImpl implements ISplatJobService {
         return "auto";
     }
 
+    /** traditional（默认）/ street（长街景 VGGT） */
+    private static String normalizeReconstructMode(String mode) {
+        if (StringUtils.isEmpty(mode)) {
+            return "traditional";
+        }
+        String m = mode.trim().toLowerCase(Locale.ROOT);
+        if ("street".equals(m) || "vggt".equals(m) || "long".equals(m)
+                || "长街景".equals(mode.trim()) || "街景".equals(mode.trim())) {
+            return "street";
+        }
+        return "traditional";
+    }
+
+    private File resolveStreetPipelineScript(AlbumProperties.SplatConfig cfg) {
+        if (cfg == null) {
+            return null;
+        }
+        if (StringUtils.isNotEmpty(cfg.getStreetPipelineScript())) {
+            File f = new File(cfg.getStreetPipelineScript());
+            if (f.isFile()) {
+                return f;
+            }
+        }
+        if (StringUtils.isNotEmpty(cfg.getPipelineScript())) {
+            File trad = new File(cfg.getPipelineScript());
+            File sibling = new File(trad.getParentFile(), "run_pipeline_street.ps1");
+            if (sibling.isFile()) {
+                return sibling;
+            }
+        }
+        return null;
+    }
+
+    private void fillStreetCapability(SplatJobStatusVo vo) {
+        if (vo == null) {
+            return;
+        }
+        StreetCapability cap = evaluateStreetCapability(albumProperties.getSplat());
+        vo.setStreetAvailable(cap.available);
+        vo.setStreetUnavailableReason(cap.available ? null : cap.reason);
+        vo.setGpuName(cap.gpuName);
+        vo.setGpuVramMb(cap.vramMb > 0 ? Integer.valueOf(cap.vramMb) : null);
+    }
+
+    private StreetCapability evaluateStreetCapability(AlbumProperties.SplatConfig cfg) {
+        int minMb = 6144;
+        if (cfg != null && cfg.getStreetMinVramMb() > 0) {
+            minMb = cfg.getStreetMinVramMb();
+        }
+        GpuProbe gpu = detectGpuCached();
+        StreetCapability out = new StreetCapability();
+        out.gpuName = gpu.name;
+        out.vramMb = gpu.vramMb;
+        if (!gpu.found) {
+            out.available = false;
+            out.reason = "未检测到 NVIDIA 显卡（需 nvidia-smi）。长街景不可用，请改用「传统」重建。";
+            return out;
+        }
+        if (gpu.vramMb > 0 && gpu.vramMb < minMb) {
+            out.available = false;
+            String vramLabel = gpu.vramMb >= 1024
+                    ? String.format(Locale.ROOT, "%.0fGB", gpu.vramMb / 1024.0)
+                    : (gpu.vramMb + "MB");
+            String needLabel = String.format(Locale.ROOT, "%.0fGB", minMb / 1024.0);
+            out.reason = "当前显卡「" + gpu.name + "」（约 " + vramLabel
+                    + "）显存不足，长街景需约 " + needLabel
+                    + "+（推荐 RTX 4060 8GB）。请改用「传统」重建。";
+            return out;
+        }
+        out.available = true;
+        out.reason = null;
+        return out;
+    }
+
+    private GpuProbe detectGpuCached() {
+        long now = System.currentTimeMillis();
+        GpuProbe cached = cachedGpuProbe;
+        if (cached != null && (now - cachedGpuProbeAtMs) < 60_000L) {
+            return cached;
+        }
+        synchronized (this) {
+            if (cachedGpuProbe != null && (System.currentTimeMillis() - cachedGpuProbeAtMs) < 60_000L) {
+                return cachedGpuProbe;
+            }
+            GpuProbe probe = detectGpuViaNvidiaSmi();
+            cachedGpuProbe = probe;
+            cachedGpuProbeAtMs = System.currentTimeMillis();
+            return probe;
+        }
+    }
+
+    private static GpuProbe detectGpuViaNvidiaSmi() {
+        GpuProbe probe = new GpuProbe();
+        Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.total",
+                    "--format=csv,noheader,nounits");
+            pb.redirectErrorStream(true);
+            p = pb.start();
+            boolean finished = p.waitFor(8, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                return probe;
+            }
+            String line;
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), Charset.defaultCharset()))) {
+                line = br.readLine();
+            }
+            if (line == null || line.trim().isEmpty()) {
+                return probe;
+            }
+            // e.g. "NVIDIA GeForce RTX 4060 Laptop GPU, 8188"
+            String[] parts = line.split(",", 2);
+            if (parts.length >= 1) {
+                probe.name = parts[0].trim();
+                probe.found = StringUtils.isNotEmpty(probe.name)
+                        && !probe.name.toLowerCase(Locale.ROOT).contains("failed");
+            }
+            if (parts.length >= 2) {
+                String mb = parts[1].trim().replaceAll("[^0-9.]", "");
+                if (!mb.isEmpty()) {
+                    probe.vramMb = (int) Math.round(Double.parseDouble(mb));
+                }
+            }
+        } catch (Exception e) {
+            log.debug("nvidia-smi probe failed: {}", e.toString());
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
+        }
+        return probe;
+    }
+
+    private static final class GpuProbe {
+        boolean found;
+        String name = "";
+        int vramMb;
+    }
+
+    private static final class StreetCapability {
+        boolean available;
+        String reason;
+        String gpuName = "";
+        int vramMb;
+    }
+
     @Override
     public SplatJobStatusVo cancel(Long photoId) {
         Long sourceId = resolveSourceVideoId(photoId);
@@ -613,7 +815,8 @@ public class SplatJobServiceImpl implements ISplatJobService {
     private void runPipeline(Long jobId, Long photoId, File video, java.util.List<File> extraVideos,
                              java.util.List<Long> extraPhotoIds,
                              File script, AlbumProperties.SplatConfig cfg,
-                             String quality, String inputType) {
+                             String quality, String inputType, String reconstructMode) {
+        final boolean streetMode = "street".equals(normalizeReconstructMode(reconstructMode));
         BizSplatJob job = splatJobMapper.selectById(jobId);
         if (job == null) {
             semaphore().release();
@@ -665,53 +868,76 @@ public class SplatJobServiceImpl implements ISplatJobService {
                 cmd.add(ffmpeg);
                 cmd.add("-Ffprobe");
                 cmd.add(ffprobe);
-                cmd.add("-Colmap");
-                cmd.add(cfg.getColmapPath());
-                cmd.add("-Brush");
-                cmd.add(cfg.getBrushPath());
-                // 传 1/0，避免 PowerShell [bool] 无法把字符串 "true" 转型
-                cmd.add("-AutoAdapt");
-                cmd.add(cfg.isAutoAdapt() ? "1" : "0");
-                String device = StringUtils.isNotEmpty(cfg.getColmapDevice()) ? cfg.getColmapDevice().trim() : "auto";
-                cmd.add("-ColmapDevice");
-                cmd.add(device);
-                // 0 表示交给脚本按显卡自动填；非 0 为手动覆盖
-                cmd.add("-TargetFrames");
-                cmd.add(String.valueOf(Math.max(0, cfg.getTargetFrames())));
-                cmd.add("-FrameMaxSide");
-                cmd.add(String.valueOf(Math.max(0, cfg.getFrameMaxSide())));
-                cmd.add("-MaxSplats");
-                cmd.add(String.valueOf(Math.max(0, cfg.getMaxSplats())));
-                cmd.add("-TotalSteps");
-                cmd.add(String.valueOf(Math.max(0, cfg.getTotalSteps())));
-                cmd.add("-MaxResolution");
-                cmd.add(String.valueOf(Math.max(0, cfg.getMaxResolution())));
                 cmd.add("-Quality");
                 cmd.add(StringUtils.isNotEmpty(quality) ? quality : "balanced");
-                cmd.add("-InputType");
-                cmd.add(StringUtils.isNotEmpty(inputType) ? inputType : "auto");
-                cmd.add("-BrushRetry");
-                cmd.add("1");
-                if (extraVideos != null && !extraVideos.isEmpty()) {
-                    StringBuilder sb = new StringBuilder();
-                    for (File f : extraVideos) {
-                        if (f == null || !f.isFile()) {
-                            continue;
+                if (streetMode) {
+                    // 长街景：只传 VGGT 相关参数，不碰传统 COLMAP/Brush 逻辑
+                    if (StringUtils.isNotEmpty(cfg.getVggtRoot())) {
+                        cmd.add("-VggtRoot");
+                        cmd.add(cfg.getVggtRoot().trim());
+                    }
+                    if (StringUtils.isNotEmpty(cfg.getVggtPython())) {
+                        cmd.add("-VggtPython");
+                        cmd.add(cfg.getVggtPython().trim());
+                    }
+                    if (StringUtils.isNotEmpty(cfg.getVggtConfig())) {
+                        cmd.add("-VggtConfig");
+                        cmd.add(cfg.getVggtConfig().trim());
+                    }
+                    log.info("splat street mode photoId={} script={}", photoId, script.getAbsolutePath());
+                } else {
+                    cmd.add("-Colmap");
+                    cmd.add(cfg.getColmapPath());
+                    cmd.add("-Brush");
+                    cmd.add(cfg.getBrushPath());
+                    // 传 1/0，避免 PowerShell [bool] 无法把字符串 "true" 转型
+                    cmd.add("-AutoAdapt");
+                    cmd.add(cfg.isAutoAdapt() ? "1" : "0");
+                    String device = StringUtils.isNotEmpty(cfg.getColmapDevice()) ? cfg.getColmapDevice().trim() : "auto";
+                    cmd.add("-ColmapDevice");
+                    cmd.add(device);
+                    // 0 表示交给脚本按显卡自动填；非 0 为手动覆盖
+                    cmd.add("-TargetFrames");
+                    cmd.add(String.valueOf(Math.max(0, cfg.getTargetFrames())));
+                    cmd.add("-FrameMaxSide");
+                    cmd.add(String.valueOf(Math.max(0, cfg.getFrameMaxSide())));
+                    cmd.add("-MaxSplats");
+                    cmd.add(String.valueOf(Math.max(0, cfg.getMaxSplats())));
+                    cmd.add("-TotalSteps");
+                    cmd.add(String.valueOf(Math.max(0, cfg.getTotalSteps())));
+                    cmd.add("-MaxResolution");
+                    cmd.add(String.valueOf(Math.max(0, cfg.getMaxResolution())));
+                    cmd.add("-InputType");
+                    cmd.add(StringUtils.isNotEmpty(inputType) ? inputType : "auto");
+                    cmd.add("-BrushRetry");
+                    cmd.add("1");
+                    if (extraVideos != null && !extraVideos.isEmpty()) {
+                        StringBuilder sb = new StringBuilder();
+                        for (File f : extraVideos) {
+                            if (f == null || !f.isFile()) {
+                                continue;
+                            }
+                            if (sb.length() > 0) {
+                                sb.append('|');
+                            }
+                            sb.append(f.getAbsolutePath());
                         }
                         if (sb.length() > 0) {
-                            sb.append('|');
+                            cmd.add("-ExtraVideos");
+                            cmd.add(sb.toString());
                         }
-                        sb.append(f.getAbsolutePath());
                     }
-                    if (sb.length() > 0) {
-                        cmd.add("-ExtraVideos");
-                        cmd.add(sb.toString());
+                    // 空参数会导致部分环境下 PowerShell 直接异常退出，勿传空串
+                    if (StringUtils.isNotEmpty(cfg.getBrushExtraArgs())) {
+                        cmd.add("-BrushExtraArgs");
+                        cmd.add(cfg.getBrushExtraArgs().trim());
                     }
-                }
-                // 空参数会导致部分环境下 PowerShell 直接异常退出，勿传空串
-                if (StringUtils.isNotEmpty(cfg.getBrushExtraArgs())) {
-                    cmd.add("-BrushExtraArgs");
-                    cmd.add(cfg.getBrushExtraArgs().trim());
+                    String imuDir = resolveImuDir(photoId);
+                    if (StringUtils.isNotEmpty(imuDir)) {
+                        cmd.add("-ImuDir");
+                        cmd.add(imuDir);
+                        log.info("splat with IMU dir photoId={} imuDir={}", photoId, imuDir);
+                    }
                 }
                 pb = new ProcessBuilder(cmd);
             } else {
@@ -986,6 +1212,9 @@ public class SplatJobServiceImpl implements ISplatJobService {
                 }
                 if (root.hasNonNull("quality")) {
                     vo.setQuality(root.get("quality").asText());
+                }
+                if (root.hasNonNull("reconstructMode")) {
+                    vo.setReconstructMode(root.get("reconstructMode").asText());
                 }
                 if (vo.getFrameCount() == null && root.has("frameCount") && root.get("frameCount").canConvertToInt()) {
                     vo.setFrameCount(root.get("frameCount").asInt());
@@ -1365,7 +1594,88 @@ public class SplatJobServiceImpl implements ISplatJobService {
         } else if (STATUS_FAILED.equals(job.getStatus())) {
             vo.setHint("可改「快速」档、勾选补拍，或左右扫着拍增加重叠后再试");
         }
+        fillImuFields(vo, job.getPhotoId());
+        if (Boolean.TRUE.equals(vo.getImuReady())) {
+            if (STATUS_NONE.equals(job.getStatus()) || job.getStatus() == null) {
+                vo.setHint("已关联 IMU：将按陀螺仪运动选帧，提高位姿成功率");
+            }
+        }
         return vo;
+    }
+
+    private void fillImuFields(SplatJobStatusVo vo, Long sourceVideoId) {
+        if (vo == null || sourceVideoId == null) {
+            return;
+        }
+        BizPhoto video = photoService.getById(sourceVideoId);
+        if (video == null) {
+            return;
+        }
+        boolean ready = video.getImuReady() != null && video.getImuReady() == 1;
+        String dir = video.getImuDir();
+        if (!ready && StringUtils.isEmpty(dir) && StringUtils.isNotEmpty(video.getFilePath())) {
+            File parent = new File(video.getFilePath()).getParentFile();
+            if (parent != null && parent.isDirectory()) {
+                File[] csvs = parent.listFiles((d, n) -> n != null && n.toLowerCase(Locale.ROOT).endsWith(".csv"));
+                if (csvs != null && csvs.length > 0) {
+                    boolean gyro = false;
+                    boolean accel = false;
+                    for (File c : csvs) {
+                        String n = c.getName().toLowerCase(Locale.ROOT);
+                        if (n.contains("gyro")) {
+                            gyro = true;
+                        }
+                        if (n.contains("accel")) {
+                            accel = true;
+                        }
+                    }
+                    if (gyro && accel) {
+                        ready = true;
+                        dir = parent.getAbsolutePath();
+                    }
+                }
+            }
+        }
+        vo.setImuReady(ready);
+        vo.setImuDir(dir);
+        vo.setImuFiles(video.getImuFiles());
+    }
+
+    /** 解析视频关联的 IMU 目录；无则返回 null */
+    private String resolveImuDir(Long sourceVideoId) {
+        BizPhoto video = photoService.getById(sourceVideoId);
+        if (video == null) {
+            return null;
+        }
+        if (StringUtils.isNotEmpty(video.getImuDir())) {
+            File d = new File(video.getImuDir());
+            if (d.isDirectory()) {
+                return d.getAbsolutePath();
+            }
+        }
+        if (StringUtils.isNotEmpty(video.getFilePath())) {
+            File parent = new File(video.getFilePath()).getParentFile();
+            if (parent != null && parent.isDirectory()) {
+                File[] csvs = parent.listFiles((dir, n) -> n != null && n.toLowerCase(Locale.ROOT).endsWith(".csv"));
+                if (csvs != null) {
+                    boolean gyro = false;
+                    boolean accel = false;
+                    for (File c : csvs) {
+                        String n = c.getName().toLowerCase(Locale.ROOT);
+                        if (n.contains("gyro")) {
+                            gyro = true;
+                        }
+                        if (n.contains("accel")) {
+                            accel = true;
+                        }
+                    }
+                    if (gyro && accel) {
+                        return parent.getAbsolutePath();
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -1587,7 +1897,20 @@ public class SplatJobServiceImpl implements ISplatJobService {
             return;
         }
         if (!keepPly) {
-            wipeJobDir(jobDir);
+            // 失败也保留 status.json / job.log / cover，便于前端看失败原因与排查 Brush/COLMAP
+            File[] failKeep = jobDir.listFiles();
+            if (failKeep != null) {
+                for (File c : failKeep) {
+                    String name = c.getName();
+                    if ("status.json".equalsIgnoreCase(name)
+                            || "job.log".equalsIgnoreCase(name)
+                            || "cover.jpg".equalsIgnoreCase(name)
+                            || "gpu_profile.txt".equalsIgnoreCase(name)) {
+                        continue;
+                    }
+                    deleteRecursive(c);
+                }
+            }
             return;
         }
         File ply = findPlyInJobDir(jobDir);

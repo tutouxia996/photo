@@ -11,11 +11,13 @@ public interface ISplatJobService {
     SplatJobStatusVo status(Long photoId);
 
     /**
-     * @param quality        fast / balanced / fine，空则 balanced
-     * @param inputType      auto / perspective / pano，空则 auto
-     * @param extraPhotoIds  同相册附加视频（补拍/多段），可空
+     * @param quality           fast / balanced / fine，空则 balanced
+     * @param inputType         auto / perspective / pano，空则 auto
+     * @param extraPhotoIds     同相册附加视频（补拍/多段），可空
+     * @param reconstructMode   traditional（默认，COLMAP+Brush）/ street（VGGT 长街景）
      */
-    SplatJobStatusVo start(Long photoId, String operator, String quality, String inputType, java.util.List<Long> extraPhotoIds);
+    SplatJobStatusVo start(Long photoId, String operator, String quality, String inputType,
+                           java.util.List<Long> extraPhotoIds, String reconstructMode);
 
     /** 取消排队/尝试结束本机进程（尽力而为） */
     SplatJobStatusVo cancel(Long photoId);

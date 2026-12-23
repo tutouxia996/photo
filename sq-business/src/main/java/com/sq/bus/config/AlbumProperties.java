@@ -161,6 +161,23 @@ public class AlbumProperties {
          * 例：D:/work/学习/相册网站/splat-worker/run_pipeline.ps1
          */
         private String pipelineScript = "";
+        /**
+         * 长街景管线（VGGT-Long++），与传统 COLMAP+Brush 独立。
+         * 例：D:/work/学习/相册网站/splat-worker/run_pipeline_street.ps1
+         * 为空则回退到与 pipelineScript 同目录的 run_pipeline_street.ps1
+         */
+        private String streetPipelineScript = "";
+        /** VGGT-Long++ 仓库根目录（含 weights/） */
+        private String vggtRoot = "D:/tools/vggt-long-plus-plus";
+        /** VGGT 所用 Python（建议 conda 环境 python.exe） */
+        private String vggtPython = "";
+        /** 覆盖默认低显存 yaml；空则用脚本内 configs/album_4060_8g.yaml */
+        private String vggtConfig = "";
+        /**
+         * 长街景（VGGT）最低显存 MB。官方 checkpoint 峰值约 5.08GiB，
+         * 默认 6144（6GB）以拦住 1050 Ti 4G；4060 8G 可通过。
+         */
+        private int streetMinVramMb = 6144;
         /** COLMAP 的 colmap.exe 绝对路径 */
         private String colmapPath = "";
         /** Brush CLI（brush.exe / brush_app.exe）绝对路径 */

@@ -117,9 +117,14 @@ export function getSplatStatus(photoId) {
   })
 }
 
-/** 启动本机 3D 重建（后台慢任务） quality / inputType / extraPhotoIds(补拍视频 id 列表) */
-export function startSplatJob(photoId, { quality = 'balanced', inputType = 'auto', extraPhotoIds = [] } = {}) {
-  const params = { quality, inputType }
+/** 启动本机 3D 重建（后台慢任务） quality / inputType / reconstructMode / extraPhotoIds */
+export function startSplatJob(photoId, {
+  quality = 'balanced',
+  inputType = 'auto',
+  reconstructMode = 'traditional',
+  extraPhotoIds = []
+} = {}) {
+  const params = { quality, inputType, reconstructMode: reconstructMode || 'traditional' }
   if (Array.isArray(extraPhotoIds) && extraPhotoIds.length) {
     params.extraPhotoIds = extraPhotoIds
   }
@@ -166,6 +171,41 @@ export function importSplatPly(albumId, file, sourcePhotoId) {
     data: form,
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 600000
+  })
+}
+
+/** 批量导入 IMU 侧车 CSV（按文件名匹配视频，写入视频同目录） */
+export function importPhotoImu(albumId, files, photoId) {
+  const form = new FormData()
+  form.append('albumId', albumId)
+  if (photoId != null && photoId !== '') {
+    form.append('photoId', photoId)
+  }
+  const list = Array.isArray(files) ? files : [files]
+  list.forEach((f) => {
+    if (f) form.append('files', f)
+  })
+  return request({
+    url: '/album/photo/imu/import',
+    method: 'post',
+    data: form,
+    headers: {
+      'Content-Type': 'multipart/form-data',
+      repeatSubmit: false
+    },
+    timeout: 600000
+  })
+}
+
+/** 扫描相册视频同目录，回填 IMU 关联 */
+export function discoverPhotoImu(albumId) {
+  return request({
+    url: '/album/photo/imu/discover',
+    method: 'post',
+    params: { albumId },
+    data: { _ts: Date.now() },
+    headers: { repeatSubmit: false },
+    timeout: 120000
   })
 }
 

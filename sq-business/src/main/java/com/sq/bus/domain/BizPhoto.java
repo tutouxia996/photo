@@ -95,6 +95,15 @@ public class BizPhoto implements Serializable {
 
     private String remark;
 
+    /** IMU 侧车目录（通常与视频同目录） */
+    private String imuDir;
+
+    /** 是否已关联可用 IMU：0否 1是 */
+    private Integer imuReady;
+
+    /** 已关联 IMU 文件名，逗号分隔 */
+    private String imuFiles;
+
     /** 出图质量分 0-100，未打分为空 */
     private Integer aestheticScore;
 
