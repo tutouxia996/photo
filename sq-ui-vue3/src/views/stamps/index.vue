@@ -693,12 +693,10 @@ async function onBatchRemove() {
   position: relative;
   &:hover .stamp-frame {
     transform: translateY(-3px);
-    box-shadow: 0 14px 28px rgba(40, 28, 16, 0.18);
   }
-  &.is-selected .stamp-frame {
+  &.is-selected .stamp-frame img {
     outline: 2px solid #c45c26;
-    outline-offset: -2px;
-    box-shadow: 0 0 0 3px rgba(196, 92, 38, 0.22);
+    outline-offset: 2px;
   }
   &.is-select-mode:hover .stamp-frame {
     transform: none;
@@ -719,28 +717,26 @@ async function onBatchRemove() {
   box-shadow: 0 2px 8px rgba(40, 28, 16, 0.12);
 }
 .stamp-frame {
-  display: block;
-  background:
-    linear-gradient(45deg, #e8e0d4 25%, transparent 25%),
-    linear-gradient(-45deg, #e8e0d4 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #e8e0d4 75%),
-    linear-gradient(-45deg, transparent 75%, #e8e0d4 75%);
-  background-size: 12px 12px;
-  background-position: 0 0, 0 6px, 6px -6px, -6px 0;
-  background-color: #f3ebe0;
+  /* 只展示抠好的票面，不要底板/边框/棋盘衬底 */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  background: transparent;
   border: none;
-  box-shadow: 0 4px 14px rgba(40, 28, 16, 0.1);
-  transition: transform 0.18s ease, box-shadow 0.18s ease;
-  aspect-ratio: 4 / 5;
-  overflow: hidden;
-  padding: 10px;
+  box-shadow: none;
+  padding: 0;
+  outline: none;
+  transition: transform 0.18s ease;
   img {
-    width: 100%;
-    height: 100%;
+    width: auto;
+    max-width: 100%;
+    height: auto;
+    max-height: 200px;
     object-fit: contain;
     display: block;
     background: transparent;
-    filter: drop-shadow(0 2px 6px rgba(40, 28, 16, 0.18));
+    filter: none;
   }
 }
 .stamp-caption {
@@ -780,27 +776,23 @@ async function onBatchRemove() {
 .preview-wrap {
   min-height: 200px;
   max-height: 280px;
-  background-color: #2a2622;
-  background-image:
-    linear-gradient(45deg, #3a342e 25%, transparent 25%),
-    linear-gradient(-45deg, #3a342e 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #3a342e 75%),
-    linear-gradient(-45deg, transparent 75%, #3a342e 75%);
-  background-size: 16px 16px;
-  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  /* 深色实底：只衬透明区域，不要棋盘/米色边条 */
+  background: #1a1816;
   border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  padding: 12px;
+  padding: 16px;
 }
 .preview-img {
   max-width: 100%;
-  max-height: 250px;
+  max-height: 248px;
   object-fit: contain;
-  border-radius: 4px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  display: block;
 }
 .preview-empty {
   margin: 0;

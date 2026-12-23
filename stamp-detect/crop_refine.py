@@ -194,21 +194,27 @@ def _build_edge_mask(rgb: np.ndarray, mode: str) -> np.ndarray:
     return edge
 
 
-def _despill_black_fringe(rgb: np.ndarray, alpha: np.ndarray) -> np.ndarray:
-    """半透明齿缘去黑边：假定背景近黑，把混入的黑底从 RGB 里除掉。"""
+def _despill_black_fringe(rgb: np.ndarray, alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    半透明齿缘去黑边，并清掉低透明度「雾边」。
+    低 alpha 米色雾会在棋盘格上显成一块矩形底板。
+    """
     a = alpha.astype(np.float32) / 255.0
     out = rgb.astype(np.float32)
-    fringe = (a > 0.04) & (a < 0.92)
-    if not np.any(fringe):
-        return rgb
-    inv = np.maximum(a[fringe], 0.18)
-    for c in range(3):
-        ch = out[:, :, c]
-        ch[fringe] = np.clip(ch[fringe] / inv, 0, 255)
-        out[:, :, c] = ch
-    # 完全透明处清零，避免 JPEG/预览误把黑底当票纸
+    # 弱半透明直接掐掉，避免包围盒外圈残雾
+    kill = a < 0.18
+    alpha = alpha.copy()
+    alpha[kill] = 0
+    a = alpha.astype(np.float32) / 255.0
+    fringe = (a > 0.18) & (a < 0.92)
+    if np.any(fringe):
+        inv = np.maximum(a[fringe], 0.22)
+        for c in range(3):
+            ch = out[:, :, c]
+            ch[fringe] = np.clip(ch[fringe] / inv, 0, 255)
+            out[:, :, c] = ch
     out[a < 0.02] = 0
-    return out.astype(np.uint8)
+    return out.astype(np.uint8), alpha
 
 
 def _mask_to_alpha(rgb: np.ndarray, edge_mask: np.ndarray, mode: str) -> np.ndarray:
@@ -304,12 +310,13 @@ def _mask_to_alpha(rgb: np.ndarray, edge_mask: np.ndarray, mode: str) -> np.ndar
     return alpha
 
 
-def _trim_by_alpha(rgb: np.ndarray, alpha: np.ndarray, pad_ratio: float = 0.008) -> tuple[np.ndarray, np.ndarray]:
+def _trim_by_alpha(rgb: np.ndarray, alpha: np.ndarray, pad_ratio: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """贴紧不透明包围盒；默认不加 pad，避免透明边框被当成「底板」。"""
     ys, xs = np.where(alpha > 0)
     if len(xs) < 20:
         return rgb, alpha
     h, w = alpha.shape[:2]
-    pad = max(1, int(round(pad_ratio * max(h, w))))
+    pad = max(0, int(round(pad_ratio * max(h, w))))
     x0 = max(0, int(xs.min()) - pad)
     y0 = max(0, int(ys.min()) - pad)
     x1 = min(w, int(xs.max()) + 1 + pad)
@@ -745,7 +752,7 @@ def refine_stamp_pair(
         edge = _build_edge_mask(src_rgb, src_mode)
         amode = "dark" if ("dark" in src_mode or _is_dark_scene(src_mode, _luma_chroma(src_rgb)[0])) else src_mode
         alpha = _mask_to_alpha(src_rgb, edge, amode)
-        out = _despill_black_fringe(src_rgb, alpha)
+        out, alpha = _despill_black_fringe(src_rgb, alpha)
         out, alpha = _trim_by_alpha(out, alpha)
         return out, alpha, float(ang), amode if "dark" in amode else src_mode, []
 
@@ -801,7 +808,7 @@ def refine_stamp_pair(
     # 约定拍摄黑底：强制走 dark 抠图，避免 mode 误判成 light
     alpha_mode = "dark" if ("dark" in mode or _is_dark_scene(mode, _luma_chroma(crop)[0])) else mode
     alpha = _mask_to_alpha(crop, edge_w, alpha_mode)
-    crop = _despill_black_fringe(crop, alpha)
+    crop, alpha = _despill_black_fringe(crop, alpha)
     crop, alpha = _trim_by_alpha(crop, alpha)
     return crop, alpha, float(ang), alpha_mode if "dark" in alpha_mode else mode, corners
 
@@ -832,7 +839,7 @@ def crop_region(
         mode = "dark-fallback" if _is_dark_scene("dark", _luma_chroma(crop)[0]) else "fallback-box"
         edge = _build_edge_mask(crop, mode)
         alpha = _mask_to_alpha(crop, edge, mode)
-        crop = _despill_black_fringe(crop, alpha)
+        crop, alpha = _despill_black_fringe(crop, alpha)
         crop, alpha = _trim_by_alpha(crop, alpha)
         corners = []
 

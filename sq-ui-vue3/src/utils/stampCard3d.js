@@ -59,8 +59,8 @@ function createMesh(state, frontCanvas, backCanvas) {
   const aspect = frontCanvas.width / Math.max(1, frontCanvas.height)
   const cardW = 3.2
   const cardH = cardW / aspect
-  // 真实邮票纸很薄；过厚会像「厚卡片 + 侧面边框」
-  const depth = 0.006
+  // 双面薄片，不要 Box 侧面米色边（会看成「竖边条」）
+  const gap = 0.002
 
   state.frontTexture = new THREE.CanvasTexture(frontCanvas)
   state.backTexture = new THREE.CanvasTexture(backCanvas)
@@ -71,31 +71,30 @@ function createMesh(state, frontCanvas, backCanvas) {
   state.frontTexture.premultiplyAlpha = true
   state.backTexture.premultiplyAlpha = true
 
-  const geo = new THREE.BoxGeometry(cardW, cardH, depth)
-  const edge = new THREE.MeshBasicMaterial({
-    color: 0xc8bba8,
-    transparent: true,
-    opacity: 0.55,
-    depthWrite: false
-  })
+  const geo = new THREE.PlaneGeometry(cardW, cardH)
   const frontMat = new THREE.MeshBasicMaterial({
     map: state.frontTexture,
     transparent: true,
-    alphaTest: 0.08,
+    alphaTest: 0.12,
     side: THREE.FrontSide,
     depthWrite: true
   })
   const backMat = new THREE.MeshBasicMaterial({
     map: state.backTexture,
     transparent: true,
-    alphaTest: 0.08,
+    alphaTest: 0.12,
     side: THREE.FrontSide,
     depthWrite: true
   })
-  const mats = [edge, edge, edge, edge, frontMat, backMat]
-  const mesh = new THREE.Mesh(geo, mats)
+  const front = new THREE.Mesh(geo, frontMat)
+  front.position.z = gap
+  const back = new THREE.Mesh(geo, backMat)
+  back.rotation.y = Math.PI
+  back.position.z = -gap
+
   state.cardGroup = new THREE.Group()
-  state.cardGroup.add(mesh)
+  state.cardGroup.add(front)
+  state.cardGroup.add(back)
   state.scene.add(state.cardGroup)
 }
 

@@ -1583,12 +1583,13 @@ function cutoutStampOnBlack(sourceCanvas) {
       if (yv <= hard || yv < valleyThr) a = 0
       else a = Math.round(Math.min(1, Math.max(0, (yv - hard) / (full - hard))) * 255)
     }
-    if (a < 8) {
+    // 弱半透明直接掐掉，避免包围盒外圈米色雾边被看成「底板」
+    if (a < 46) {
       od[px] = od[px + 1] = od[px + 2] = od[px + 3] = 0
       continue
     }
     // 半透明齿缘去黑（假定背景近黑）
-    const f = Math.max(a / 255, 0.18)
+    const f = Math.max(a / 255, 0.22)
     od[px] = Math.min(255, Math.round(data[px] / f))
     od[px + 1] = Math.min(255, Math.round(data[px + 1] / f))
     od[px + 2] = Math.min(255, Math.round(data[px + 2] / f))
