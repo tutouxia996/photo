@@ -536,20 +536,23 @@ export async function applyManualQuadCrop(fileOrUrl, quadNatural, opts = {}) {
     }))
     const warped = warpStampByQuad(canvas, quad)
     if (!warped?.canvas) throw new Error('透视矫正失败')
+    const cut = cutoutStampOnBlack(warped.canvas)
+    const out = cut.canvas || warped.canvas
+    const asPng = !!cut.hasTransparent
     const blob = await new Promise((resolve, reject) => {
-      warped.canvas.toBlob(
+      out.toBlob(
         (b) => (b ? resolve(b) : reject(new Error('导出失败'))),
-        'image/jpeg',
-        0.93
+        asPng ? 'image/png' : 'image/jpeg',
+        asPng ? undefined : 0.93
       )
     })
     return {
       blob,
-      width: warped.canvas.width,
-      height: warped.canvas.height,
+      width: out.width,
+      height: out.height,
       angle: warped.angle || 0,
       previewUrl: URL.createObjectURL(blob),
-      hasTransparent: false,
+      hasTransparent: asPng,
       manualCorrected: true
     }
   } finally {
@@ -1508,24 +1511,164 @@ export function detectStampRegions(data, w, h) {
   return []
 }
 
-function exportCropResult(out, angle, meta) {
-  return new Promise((resolve, reject) => {
-    out.toBlob((b) => {
-      if (!b) {
-        reject(new Error('裁剪导出失败'))
-        return
+/**
+ * 黑底单票抠图：近黑硬透明，齿孔谷按亮度切开，内部图稿孔填回。
+ * @returns {{ canvas: HTMLCanvasElement, hasTransparent: boolean }}
+ */
+function cutoutStampOnBlack(sourceCanvas) {
+  if (!sourceCanvas) return { canvas: sourceCanvas, hasTransparent: false }
+  const w = sourceCanvas.width
+  const h = sourceCanvas.height
+  if (w < 8 || h < 8) return { canvas: sourceCanvas, hasTransparent: false }
+
+  const ctx = sourceCanvas.getContext('2d', { willReadFrequently: true })
+  const img = ctx.getImageData(0, 0, w, h)
+  const data = img.data
+  const luma = new Float32Array(w * h)
+  const border = []
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4
+      const yv = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+      luma[y * w + x] = yv
+      if (y === 0 || y === h - 1 || x === 0 || x === w - 1) border.push(yv)
+    }
+  }
+  border.sort((a, b) => a - b)
+  const bgL = Math.min(42, border[Math.floor(border.length * 0.35)] || 0)
+  const hard = Math.max(bgL + 22, 48)
+  const full = Math.max(hard + 38, 100)
+
+  // 二值前景
+  const mask = new Uint8Array(w * h)
+  for (let i = 0; i < luma.length; i++) mask[i] = luma[i] > hard ? 1 : 0
+  const opened = morphOpenProper(mask, w, h, 1)
+  const comps = listComponents(opened, w, h, 80)
+  const best = pickBestStampComponent(comps, w, h)
+  if (!best) return { canvas: sourceCanvas, hasTransparent: false }
+
+  const filled = fillComponentHoles(best.filled, w, h)
+  const bin = new Uint8Array(w * h)
+  for (let i = 0; i < filled.n; i++) bin[filled.ys[i] * w + filled.xs[i]] = 1
+
+  // 估算齿带宽度，核心不透明（分次小半径腐蚀，避免大核卡顿）
+  const tooth = Math.max(4, Math.min(18, Math.round(0.034 * Math.min(w, h))))
+  let core = bin
+  const erodeSteps = Math.max(1, Math.ceil(tooth / 2))
+  for (let s = 0; s < erodeSteps; s++) core = morphErode(core, w, h, 2)
+  let paperSum = 0
+  let paperN = 0
+  for (let i = 0; i < luma.length; i++) {
+    if (!core[i]) continue
+    paperSum += luma[i]
+    paperN++
+  }
+  const paperL = paperN > 0 ? paperSum / paperN : 175
+  const valleyThr = Math.min(Math.max(bgL + 28, paperL - 55), paperL - 30)
+
+  const out = document.createElement('canvas')
+  out.width = w
+  out.height = h
+  const octx = out.getContext('2d')
+  const outImg = octx.createImageData(w, h)
+  const od = outImg.data
+
+  for (let i = 0; i < luma.length; i++) {
+    const px = i * 4
+    const yv = luma[i]
+    let a = 0
+    if (core[i]) {
+      a = 255
+    } else if (bin[i]) {
+      if (yv <= hard || yv < valleyThr) a = 0
+      else a = Math.round(Math.min(1, Math.max(0, (yv - hard) / (full - hard))) * 255)
+    }
+    if (a < 8) {
+      od[px] = od[px + 1] = od[px + 2] = od[px + 3] = 0
+      continue
+    }
+    // 半透明齿缘去黑（假定背景近黑）
+    const f = Math.max(a / 255, 0.18)
+    od[px] = Math.min(255, Math.round(data[px] / f))
+    od[px + 1] = Math.min(255, Math.round(data[px + 1] / f))
+    od[px + 2] = Math.min(255, Math.round(data[px + 2] / f))
+    od[px + 3] = a
+  }
+  octx.putImageData(outImg, 0, 0)
+
+  // 按 alpha 收紧包围盒
+  let minX = w
+  let minY = h
+  let maxX = 0
+  let maxY = 0
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (od[(y * w + x) * 4 + 3] < 8) continue
+      if (x < minX) minX = x
+      if (y < minY) minY = y
+      if (x > maxX) maxX = x
+      if (y > maxY) maxY = y
+    }
+  }
+  if (maxX <= minX || maxY <= minY) return { canvas: out, hasTransparent: true }
+  const pad = Math.max(1, Math.round(0.008 * Math.max(w, h)))
+  const x0 = Math.max(0, minX - pad)
+  const y0 = Math.max(0, minY - pad)
+  const tw = Math.min(w, maxX + 1 + pad) - x0
+  const th = Math.min(h, maxY + 1 + pad) - y0
+  const trimmed = document.createElement('canvas')
+  trimmed.width = tw
+  trimmed.height = th
+  trimmed.getContext('2d').drawImage(out, x0, y0, tw, th, 0, 0, tw, th)
+  return { canvas: trimmed, hasTransparent: true }
+}
+
+function morphErode(mask, aw, ah, radius = 2) {
+  const out = new Uint8Array(mask.length)
+  const r = Math.max(1, radius | 0)
+  for (let y = 0; y < ah; y++) {
+    for (let x = 0; x < aw; x++) {
+      let ok = 1
+      for (let dy = -r; dy <= r && ok; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          const nx = x + dx
+          const ny = y + dy
+          if (nx < 0 || ny < 0 || nx >= aw || ny >= ah || !mask[ny * aw + nx]) {
+            ok = 0
+            break
+          }
+        }
       }
-      resolve({
-        blob: b,
-        width: out.width,
-        height: out.height,
-        previewUrl: URL.createObjectURL(b),
-        rect: { x: 0, y: 0, w: out.width, h: out.height },
-        norm: { x: 0, y: 0, w: 1, h: 1 },
-        angle,
-        ...meta
-      })
-    }, 'image/jpeg', 0.93)
+      out[y * aw + x] = ok
+    }
+  }
+  return out
+}
+
+function exportCropResult(out, angle, meta) {
+  const wantPng = !!meta?.hasTransparent
+  return new Promise((resolve, reject) => {
+    out.toBlob(
+      (b) => {
+        if (!b) {
+          reject(new Error('裁剪导出失败'))
+          return
+        }
+        resolve({
+          blob: b,
+          width: out.width,
+          height: out.height,
+          previewUrl: URL.createObjectURL(b),
+          rect: { x: 0, y: 0, w: out.width, h: out.height },
+          norm: { x: 0, y: 0, w: 1, h: 1 },
+          angle,
+          ...meta,
+          hasTransparent: wantPng
+        })
+      },
+      wantPng ? 'image/png' : 'image/jpeg',
+      wantPng ? undefined : 0.93
+    )
   })
 }
 
@@ -1574,8 +1717,9 @@ function cropByFrameOrQuad(canvas, frame) {
     )
   }
 
-  // 本地回退不再做激进二次 refine（易把黑底/手持票裁坏）；精修以服务端为准
-  return { out: rough, angle }
+  // 黑底抠齿孔（本地回退也要出透明 PNG）
+  const cut = cutoutStampOnBlack(rough)
+  return { out: cut.canvas || rough, angle, hasTransparent: !!cut.hasTransparent }
 }
 
 /** 后端 xyxy + angleDeg → 裁切用 frame（坐标系与当前 canvas 一致） */
@@ -1691,7 +1835,7 @@ async function exportFramesAsItems(canvas, frames, metaBase, sourceName, engine)
   const sy = (metaBase?.naturalSize?.h || canvas.height) / canvas.height
   for (let i = 0; i < total; i++) {
     const frame = frames[i]
-    const { out, angle } = cropByFrameOrQuad(canvas, frame)
+    const { out, angle, hasTransparent } = cropByFrameOrQuad(canvas, frame)
     if (!out) continue
     const editQuad =
       frame?.quad?.length === 4
@@ -1704,13 +1848,13 @@ async function exportFramesAsItems(canvas, frames, metaBase, sourceName, engine)
         : null
     const item = await exportCropResult(out, angle, {
       ...metaBase,
-      sourceName: partSourceName(sourceName, i, total),
+      sourceName: partSourceName(sourceName, i, total, hasTransparent ? '.png' : undefined),
       partIndex: total > 1 ? i : undefined,
       partTotal: total > 1 ? total : undefined,
       detectEngine: engine || 'local',
       editQuad,
       initialQuad: editQuad ? cloneQuad(editQuad) : null,
-      hasTransparent: false
+      hasTransparent: !!hasTransparent
     })
     items.push(item)
   }
@@ -1718,8 +1862,8 @@ async function exportFramesAsItems(canvas, frames, metaBase, sourceName, engine)
 }
 
 /**
- * 自动裁剪：支持一图多枚。返回 { items: CropResult[] }
- * 优先后端模型检测，失败回退本地启发式。
+ * 自动裁剪：约定一图一票、黑底拍摄。返回 { items: CropResult[] }（最多 1 枚）
+ * 优先后端抠图，失败回退本地黑底透明抠图。
  * @param {File|Blob|string} fileOrUrl
  * @param {{ maxEdge?: number, skipServer?: boolean }} opts
  */
@@ -1750,7 +1894,7 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
     ctx.drawImage(img, 0, 0, w, h)
     const { data } = ctx.getImageData(0, 0, w, h)
 
-    // 0) 后端模型检测（仅 File/Blob）
+    // 0) 后端模型检测（仅 File/Blob）——只取第一枚
     if (!opts.skipServer && typeof fileOrUrl !== 'string' && typeof FormData !== 'undefined') {
       try {
         const { detectStamps } = await import('@/api/stamps/detect')
@@ -1759,14 +1903,14 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
         const serverCrops = payload?.crops || []
         if (serverCrops.length >= 1) {
           const items = await exportServerCropsAsItems(
-            serverCrops,
+            serverCrops.slice(0, 1),
             metaBase,
             sourceName,
             `${payload?.engine || 'server'}-crop`
           )
-          if (items.length) return { items }
+          if (items.length) return { items: items.slice(0, 1) }
         }
-        const serverRegions = payload?.regions || []
+        const serverRegions = (payload?.regions || []).slice(0, 1)
         const frames = framesFromServerRegions(
           serverRegions,
           payload?.width || img.width,
@@ -1777,28 +1921,22 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
         if (frames.length >= 1) {
           const items = await exportFramesAsItems(
             canvas,
-            frames,
+            frames.slice(0, 1),
             metaBase,
             sourceName,
             payload?.engine || 'server'
           )
-          if (items.length) return { items }
+          if (items.length) return { items: items.slice(0, 1) }
         }
       } catch {
         // 服务不可用 → 本地回退
       }
     }
 
-    // 1) 本地多枚区域
+    // 1) 本地：整图黑底抠图优先（一图一票）
     const regions = detectStampRegions(data, w, h)
-    if (regions.length >= 2) {
-      const items = await exportFramesAsItems(canvas, regions, metaBase, sourceName, 'local-multi')
-      if (items.length >= 2) return { items }
-    }
-
-    // 2) 单枚：印刷框透视 / 单区域 OBB / AABB
-    let frame = detectFrameQuad(data, w, h)
-    if (!frame && regions.length === 1) frame = regions[0]
+    let frame = regions.length ? regions[0] : null
+    if (!frame) frame = detectFrameQuad(data, w, h)
     if (!frame) {
       const rough = detectStampRect(data, w, h)
       const pad = Math.round(Math.max(rough.w, rough.h) * 0.25)
@@ -1816,11 +1954,28 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
       }
     }
 
-    let { out, angle } = cropByFrameOrQuad(canvas, frame)
+    // 黑底整图：没有框时用全图微缩边距
+    if (!frame) {
+      const m = Math.round(Math.min(w, h) * 0.02)
+      frame = {
+        quad: [
+          { x: m, y: m },
+          { x: w - 1 - m, y: m },
+          { x: w - 1 - m, y: h - 1 - m },
+          { x: m, y: h - 1 - m }
+        ],
+        angle: 0
+      }
+    }
+
+    let { out, angle, hasTransparent } = cropByFrameOrQuad(canvas, frame)
     if (!out) {
       let rect = detectStampRect(data, w, h)
       rect = tightenRectByBody(data, w, h, rect)
       out = cropCanvas(canvas, rect.x, rect.y, rect.w, rect.h)
+      const cut = cutoutStampOnBlack(out)
+      out = cut.canvas || out
+      hasTransparent = !!cut.hasTransparent
       angle = 0
       frame = {
         quad: [
@@ -1840,10 +1995,11 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
         : quadFromBBox(img.width * 0.08, img.height * 0.08, img.width * 0.92, img.height * 0.92)
     const item = await exportCropResult(out, angle, {
       ...metaBase,
-      detectEngine: 'local',
+      sourceName: partSourceName(sourceName, 0, 1, hasTransparent ? '.png' : undefined),
+      detectEngine: 'local-black',
       editQuad,
       initialQuad: cloneQuad(editQuad),
-      hasTransparent: false
+      hasTransparent: !!hasTransparent
     })
     return { items: [item] }
   } finally {

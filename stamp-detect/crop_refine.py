@@ -157,6 +157,13 @@ def _is_dark_scene(mode: str, luma: np.ndarray) -> bool:
     return ("dark" in mode) or border_luma < 70 or border_dark_frac > 0.45
 
 
+def _estimate_black_bg_luma(luma: np.ndarray) -> float:
+    border = np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])
+    bg = float(np.percentile(border, 35))
+    # 拍摄约定黑底；防止过曝把阈值抬太高
+    return float(min(max(bg, 0.0), 42.0))
+
+
 def _build_edge_mask(rgb: np.ndarray, mode: str) -> np.ndarray:
     """
     真实边缘 Mask（含齿孔凹凸）。
@@ -166,12 +173,13 @@ def _build_edge_mask(rgb: np.ndarray, mode: str) -> np.ndarray:
     dark_scene = _is_dark_scene(mode, luma)
 
     if dark_scene:
-        # 黑底：偏严阈值，灰边/齿间桥接像素不要连成封闭谷
-        raw = ((luma > 88) & (luma < 252) & (~skin)).astype(np.uint8) * 255
+        bg_l = _estimate_black_bg_luma(luma)
+        hard = max(bg_l + 22.0, 48.0)
+        # 黑底：严阈值，灰桥接/齿间像素不要连成封闭谷
+        raw = ((luma > hard) & (luma < 252) & (~skin)).astype(np.uint8) * 255
         raw = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
-        raw[luma < 65] = 0
-        tooth = max(4, int(round(0.028 * min(luma.shape))))
-        # 只填内部孔，齿孔谷靠后续 alpha 挖；此处不做凸包重切
+        raw[luma <= hard] = 0
+        tooth = max(5, int(round(0.032 * min(luma.shape))))
         return _fill_mask_holes(raw, border_guard=tooth)
 
     # 浅底：用图稿+纸边种子，仍避免强 CLOSE
@@ -186,76 +194,108 @@ def _build_edge_mask(rgb: np.ndarray, mode: str) -> np.ndarray:
     return edge
 
 
+def _despill_black_fringe(rgb: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """半透明齿缘去黑边：假定背景近黑，把混入的黑底从 RGB 里除掉。"""
+    a = alpha.astype(np.float32) / 255.0
+    out = rgb.astype(np.float32)
+    fringe = (a > 0.04) & (a < 0.92)
+    if not np.any(fringe):
+        return rgb
+    inv = np.maximum(a[fringe], 0.18)
+    for c in range(3):
+        ch = out[:, :, c]
+        ch[fringe] = np.clip(ch[fringe] / inv, 0, 255)
+        out[:, :, c] = ch
+    # 完全透明处清零，避免 JPEG/预览误把黑底当票纸
+    out[a < 0.02] = 0
+    return out.astype(np.uint8)
+
+
 def _mask_to_alpha(rgb: np.ndarray, edge_mask: np.ndarray, mode: str) -> np.ndarray:
     """
     变换后：用矫正 RGB 重抠边缘，再在齿孔带挖凹陷。
-    齿孔谷必须透明，不能留白边。
+    黑底策略：近黑像素硬透明；齿孔谷按亮度软切；核心图稿不透明。
     """
     luma, chroma, skin = _luma_chroma(rgb)
     dark_scene = _is_dark_scene(mode, luma)
     h, w = luma.shape[:2]
-    guide = cv2.dilate((edge_mask > 0).astype(np.uint8) * 255, np.ones((7, 7), np.uint8), iterations=1)
-    tooth = max(3, int(round(0.03 * min(h, w))))
+    guide = cv2.dilate((edge_mask > 0).astype(np.uint8) * 255, np.ones((9, 9), np.uint8), iterations=1)
+    tooth = max(4, int(round(0.034 * min(h, w))))
 
     if dark_scene:
-        # 矫正后按亮度重阈值（比单纯 warp mask 更贴齿孔）
-        paper = ((luma > 90) & (luma < 252) & (~skin)).astype(np.uint8) * 255
-        paper[luma < 68] = 0
+        bg_l = _estimate_black_bg_luma(luma)
+        hard = max(bg_l + 22.0, 48.0)
+        full = max(hard + 38.0, 100.0)
+
+        paper = ((luma > hard) & (luma < 252) & (~skin)).astype(np.uint8) * 255
         paper = cv2.bitwise_and(paper, guide)
         paper = cv2.morphologyEx(paper, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
-        # 只填真正内部的图稿孔，齿孔带不填
-        edge = _fill_mask_holes(paper, border_guard=max(tooth, 6))
+        edge = _fill_mask_holes(paper, border_guard=max(tooth, 7))
 
-        core_r = max(4, int(round(0.035 * min(h, w))))
-        k_core = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (core_r * 2 + 1, core_r * 2 + 1))
-        core = cv2.erode(edge, k_core, iterations=1)
+        k_tooth = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tooth * 2 + 1, tooth * 2 + 1))
+        core = cv2.erode(edge, k_tooth, iterations=1)
         if float(np.mean(core > 0)) < 0.02:
             core = cv2.erode(edge, np.ones((5, 5), np.uint8), iterations=1)
 
-        paper_l = float(np.median(luma[core > 0])) if float(np.mean(core > 0)) > 0 else 180.0
-        border = np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])
-        bg_l = float(np.median(border))
-        valley_thr = max(bg_l + 20.0, paper_l - 48.0)
-        valley_thr = min(valley_thr, paper_l - 25.0)
+        paper_l = float(np.median(luma[core > 0])) if float(np.mean(core > 0)) > 0 else 175.0
+        # 齿谷：明显暗于票纸、接近黑底的像素必须透明
+        valley_thr = min(max(bg_l + 28.0, paper_l - 55.0), paper_l - 30.0)
 
-        k_tooth = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tooth * 2 + 1, tooth * 2 + 1))
-        core2 = cv2.erode(edge, k_tooth, iterations=1)
-        band = (edge > 0) & (core2 == 0)
-
-        alpha = edge.copy()
+        soft = np.clip((luma - hard) / max(1.0, full - hard), 0.0, 1.0)
+        alpha = np.zeros((h, w), dtype=np.uint8)
+        band = (edge > 0) & (core == 0)
+        alpha[core > 0] = 255
+        alpha[band] = (soft[band] * 255.0).astype(np.uint8)
         alpha[band & (luma < valley_thr)] = 0
-        alpha[luma < 55] = 0
+        alpha[luma <= hard] = 0
+        alpha[edge == 0] = 0
+
+        # 齿带开运算：切断细灰桥，露出齿谷
         tip = max(2, tooth // 2)
         k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tip * 2 + 1, tip * 2 + 1))
-        opened = cv2.morphologyEx(alpha, cv2.MORPH_OPEN, k_open, iterations=1)
-        alpha[band] = opened[band]
+        bin_a = (alpha > 40).astype(np.uint8) * 255
+        opened = cv2.morphologyEx(bin_a, cv2.MORPH_OPEN, k_open, iterations=1)
+        alpha[band & (opened == 0)] = 0
+        alpha[core > 0] = 255
+
+        carved = _carve_convexity_valleys((alpha > 40).astype(np.uint8) * 255, min_depth=max(3.0, tooth * 0.55))
+        alpha[carved == 0] = 0
+        alpha = _fill_mask_holes((alpha > 40).astype(np.uint8) * 255, border_guard=max(tooth + 2, 9))
+        # fill 后只恢复二值骨架，再按亮度重赋软边
+        core2 = cv2.erode(alpha, k_tooth, iterations=1)
+        band2 = (alpha > 0) & (core2 == 0)
         alpha[core2 > 0] = 255
-        # 轻量凸包谷底点挖空；禁止再无 guard 的全量 fill 把谷封回
-        alpha = _carve_convexity_valleys(alpha, min_depth=max(3.5, tooth * 0.7))
-        alpha = _fill_mask_holes(alpha, border_guard=max(tooth + 2, 8))
-        core3 = cv2.erode(alpha, k_tooth, iterations=1)
-        band3 = (alpha > 0) & (core3 == 0)
-        alpha[band3 & (luma < valley_thr)] = 0
-        alpha[luma < 50] = 0
-        alpha[core3 > 0] = 255
+        alpha[band2] = (soft[band2] * 255.0).astype(np.uint8)
+        alpha[band2 & (luma < valley_thr)] = 0
+        alpha[luma <= hard] = 0
+
+        # 最外缘 1.5px 按距离软化（仅已保留像素）
+        binary = (alpha > 0).astype(np.uint8) * 255
+        dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
+        rim = (alpha > 0) & (dist_in < 1.6)
+        alpha[rim] = np.clip(np.maximum(alpha[rim].astype(np.float32), dist_in[rim] * 160.0), 0, 255).astype(
+            np.uint8
+        )
+        alpha[luma <= hard] = 0
+        return alpha
+
+    edge = _fill_mask_holes((edge_mask > 0).astype(np.uint8) * 255, border_guard=max(tooth, 5))
+    band_px = max(2, int(round(0.02 * min(h, w))))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_px * 2 + 1, band_px * 2 + 1))
+    core = cv2.erode(edge, k, iterations=1)
+    band = (edge > 0) & (core == 0)
+    outside = edge == 0
+    if float(np.mean(outside)) > 0.01:
+        bg = float(np.median(luma[outside]))
     else:
-        edge = _fill_mask_holes((edge_mask > 0).astype(np.uint8) * 255, border_guard=max(tooth, 5))
-        band_px = max(2, int(round(0.02 * min(h, w))))
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_px * 2 + 1, band_px * 2 + 1))
-        core = cv2.erode(edge, k, iterations=1)
-        band = (edge > 0) & (core == 0)
-        outside = edge == 0
-        if float(np.mean(outside)) > 0.01:
-            bg = float(np.median(luma[outside]))
-        else:
-            bg = float(np.median(np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])))
-        alpha = edge.copy()
-        near_bg = (np.abs(luma - bg) < 16.0) & (chroma < 30)
-        alpha[band & near_bg] = 0
-        alpha[outside & near_bg] = 0
-        alpha[core > 0] = 255
-        alpha = _carve_convexity_valleys(alpha, min_depth=max(3.0, tooth * 0.65))
-        alpha[core > 0] = 255
+        bg = float(np.median(np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])))
+    alpha = edge.copy()
+    near_bg = (np.abs(luma - bg) < 16.0) & (chroma < 30)
+    alpha[band & near_bg] = 0
+    alpha[outside & near_bg] = 0
+    alpha[core > 0] = 255
+    alpha = _carve_convexity_valleys(alpha, min_depth=max(3.0, tooth * 0.65))
+    alpha[core > 0] = 255
 
     binary = (alpha > 0).astype(np.uint8) * 255
     dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
@@ -264,12 +304,12 @@ def _mask_to_alpha(rgb: np.ndarray, edge_mask: np.ndarray, mode: str) -> np.ndar
     return alpha
 
 
-def _trim_by_alpha(rgb: np.ndarray, alpha: np.ndarray, pad_ratio: float = 0.012) -> tuple[np.ndarray, np.ndarray]:
+def _trim_by_alpha(rgb: np.ndarray, alpha: np.ndarray, pad_ratio: float = 0.008) -> tuple[np.ndarray, np.ndarray]:
     ys, xs = np.where(alpha > 0)
     if len(xs) < 20:
         return rgb, alpha
     h, w = alpha.shape[:2]
-    pad = max(2, int(round(pad_ratio * max(h, w))))
+    pad = max(1, int(round(pad_ratio * max(h, w))))
     x0 = max(0, int(xs.min()) - pad)
     y0 = max(0, int(ys.min()) - pad)
     x1 = min(w, int(xs.max()) + 1 + pad)
@@ -648,7 +688,8 @@ def _hough_fine_angle(rgb: np.ndarray) -> float:
     return float(votes[len(votes) // 2][0])
 
 
-def _rotate_small(rgb: np.ndarray, angle_deg: float, fill=(236, 232, 224)) -> np.ndarray:
+def _rotate_small(rgb: np.ndarray, angle_deg: float, fill=(0, 0, 0)) -> np.ndarray:
+    """默认黑边填充：黑底抠图时奶油色填充会变成假「票纸底色」。"""
     if abs(angle_deg) < 0.25:
         return rgb
     h, w = rgb.shape[:2]
@@ -700,19 +741,21 @@ def refine_stamp_pair(
 
     body, mode = _stamp_mask(work)
     cnt = _largest_contour(body)
+    def _finalize_flat(src_rgb: np.ndarray, src_mode: str, ang: float):
+        edge = _build_edge_mask(src_rgb, src_mode)
+        amode = "dark" if ("dark" in src_mode or _is_dark_scene(src_mode, _luma_chroma(src_rgb)[0])) else src_mode
+        alpha = _mask_to_alpha(src_rgb, edge, amode)
+        out = _despill_black_fringe(src_rgb, alpha)
+        out, alpha = _trim_by_alpha(out, alpha)
+        return out, alpha, float(ang), amode if "dark" in amode else src_mode, []
+
     if cnt is None:
-        edge = _build_edge_mask(work, mode)
-        alpha = _mask_to_alpha(work, edge, mode)
-        crop, alpha = _trim_by_alpha(work, alpha)
-        return crop, alpha, float(angle_hint or 0.0), mode, []
+        return _finalize_flat(work, mode, float(angle_hint or 0.0))
 
     rect = cv2.minAreaRect(cnt)
     (bw, bh) = rect[1]
     if min(bw, bh) < 12:
-        edge = _build_edge_mask(work, mode)
-        alpha = _mask_to_alpha(work, edge, mode)
-        crop, alpha = _trim_by_alpha(work, alpha)
-        return crop, alpha, float(angle_hint or 0.0), mode, []
+        return _finalize_flat(work, mode, float(angle_hint or 0.0))
 
     ordered = _order_box_points(cv2.boxPoints(rect))
     ang = _top_edge_angle(ordered)
@@ -728,10 +771,8 @@ def refine_stamp_pair(
         xa, ya = max(0, x - pad), max(0, y - pad)
         xb, yb = min(w, x + rw + pad), min(h, y + rh + pad)
         crop = work[ya:yb, xa:xb]
-        edge = _build_edge_mask(crop, mode)
-        alpha = _mask_to_alpha(crop, edge, mode)
-        crop, alpha = _trim_by_alpha(crop, alpha)
-        return crop, alpha, 0.0, mode + "-aabb", []
+        out, alpha, _, amode, _ = _finalize_flat(crop, mode + "-aabb", 0.0)
+        return out, alpha, 0.0, amode, []
 
     edge = _build_edge_mask(work, mode)
     expand = 0.04 if "light" in mode else 0.032
@@ -747,18 +788,22 @@ def refine_stamp_pair(
             if cnt2 is not None:
                 ordered = _order_box_points(cv2.boxPoints(cv2.minAreaRect(cnt2)))
 
-    fill = (0, 0, 0) if "dark" in mode else (236, 232, 224)
+    # 一律黑边：浅底票最终靠 alpha 抠掉外圈，奶油填充会在齿缘留下假底色
+    fill = (0, 0, 0)
     crop, edge_w, _M, corners = _warp_rgb_and_mask(work, edge, ordered, expand=expand, fill=fill)
 
     fine = _hough_fine_angle(crop)
     if 0.35 <= abs(fine) <= 3.0:
-        crop = _rotate_small(crop, fine)
+        crop = _rotate_small(crop, fine, fill=fill)
         edge_w = _rotate_small_mask(edge_w, fine)
         ang = float(ang) + float(fine)
 
-    alpha = _mask_to_alpha(crop, edge_w, mode)
+    # 约定拍摄黑底：强制走 dark 抠图，避免 mode 误判成 light
+    alpha_mode = "dark" if ("dark" in mode or _is_dark_scene(mode, _luma_chroma(crop)[0])) else mode
+    alpha = _mask_to_alpha(crop, edge_w, alpha_mode)
+    crop = _despill_black_fringe(crop, alpha)
     crop, alpha = _trim_by_alpha(crop, alpha)
-    return crop, alpha, float(ang), mode, corners
+    return crop, alpha, float(ang), alpha_mode if "dark" in alpha_mode else mode, corners
 
 
 def crop_region(
@@ -784,9 +829,10 @@ def crop_region(
         yb2 = min(h, int(y2) + px)
         crop = rgb[ya2:yb2, xa2:xb2]
         ang = float(angle_hint or 0.0)
-        mode = "fallback-box"
+        mode = "dark-fallback" if _is_dark_scene("dark", _luma_chroma(crop)[0]) else "fallback-box"
         edge = _build_edge_mask(crop, mode)
         alpha = _mask_to_alpha(crop, edge, mode)
+        crop = _despill_black_fringe(crop, alpha)
         crop, alpha = _trim_by_alpha(crop, alpha)
         corners = []
 

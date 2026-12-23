@@ -396,6 +396,31 @@ def health():
     }
 
 
+def _is_black_bg(rgb: np.ndarray) -> bool:
+    r = rgb[:, :, 0].astype(np.float32)
+    g = rgb[:, :, 1].astype(np.float32)
+    b = rgb[:, :, 2].astype(np.float32)
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    h, w = luma.shape[:2]
+    border = np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])
+    return float(np.mean(luma < 55)) > 0.18 or float(np.median(border)) < 55
+
+
+def pick_single_region(regions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """约定：一图一票，只保留最优框。"""
+    if not regions:
+        return []
+    if len(regions) == 1:
+        return regions
+    return [
+        max(
+            regions,
+            key=lambda r: float(r.get("score") or 0)
+            * max(1.0, (float(r["x2"]) - float(r["x1"])) * (float(r["y2"]) - float(r["y1"]))),
+        )
+    ]
+
+
 @app.post("/detect")
 async def detect(file: UploadFile = File(...)):
     raw = await file.read()
@@ -406,10 +431,29 @@ async def detect(file: UploadFile = File(...)):
     except Exception as e:
         raise HTTPException(400, f"invalid image: {e}") from e
     h, w = rgb.shape[:2]
-    world = detect_yolo_world(rgb)
-    classical = detect_classical(rgb)
-    regions, engine = merge_prefer_better(world, classical)
-    # 统一用框内霍夫/OBB 精修倾角（即使已有粗角也再估，细倾角更稳）
+    black_bg = _is_black_bg(rgb)
+
+    # 黑底单票：整图作为 ROI，由 crop_refine 抠齿孔（比多框检测更稳）
+    if black_bg:
+        margin_x = max(2, int(0.01 * w))
+        margin_y = max(2, int(0.01 * h))
+        regions = [
+            {
+                "x1": float(margin_x),
+                "y1": float(margin_y),
+                "x2": float(w - 1 - margin_x),
+                "y2": float(h - 1 - margin_y),
+                "score": 1.0,
+                "angleDeg": 0.0,
+            }
+        ]
+        engine = "black-bg-single"
+    else:
+        world = detect_yolo_world(rgb)
+        classical = detect_classical(rgb)
+        regions, engine = merge_prefer_better(world, classical)
+        regions = pick_single_region(regions)
+
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     for r in regions:
         refined = estimate_angle_in_roi(
@@ -420,12 +464,13 @@ async def detect(file: UploadFile = File(...)):
             r["angleDeg"] = refined
         else:
             r["angleDeg"] = prev
-    # 服务端直接出扶正+贴齿孔裁切图，前端优先使用
+
     crops = crop_all_regions(rgb, regions) if regions else []
     return {
         "width": w,
         "height": h,
         "engine": engine,
+        "blackBg": black_bg,
         "regions": regions,
         "crops": crops,
     }

@@ -59,7 +59,8 @@ function createMesh(state, frontCanvas, backCanvas) {
   const aspect = frontCanvas.width / Math.max(1, frontCanvas.height)
   const cardW = 3.2
   const cardH = cardW / aspect
-  const depth = 0.028
+  // 真实邮票纸很薄；过厚会像「厚卡片 + 侧面边框」
+  const depth = 0.006
 
   state.frontTexture = new THREE.CanvasTexture(frontCanvas)
   state.backTexture = new THREE.CanvasTexture(backCanvas)
@@ -67,17 +68,31 @@ function createMesh(state, frontCanvas, backCanvas) {
   state.backTexture.colorSpace = THREE.SRGBColorSpace
   state.frontTexture.anisotropy = 8
   state.backTexture.anisotropy = 8
+  state.frontTexture.premultiplyAlpha = true
+  state.backTexture.premultiplyAlpha = true
 
   const geo = new THREE.BoxGeometry(cardW, cardH, depth)
-  const edge = new THREE.MeshBasicMaterial({ color: 0xd9cfc0 })
-  const mats = [
-    edge,
-    edge,
-    edge,
-    edge,
-    new THREE.MeshBasicMaterial({ map: state.frontTexture }),
-    new THREE.MeshBasicMaterial({ map: state.backTexture })
-  ]
+  const edge = new THREE.MeshBasicMaterial({
+    color: 0xc8bba8,
+    transparent: true,
+    opacity: 0.55,
+    depthWrite: false
+  })
+  const frontMat = new THREE.MeshBasicMaterial({
+    map: state.frontTexture,
+    transparent: true,
+    alphaTest: 0.08,
+    side: THREE.FrontSide,
+    depthWrite: true
+  })
+  const backMat = new THREE.MeshBasicMaterial({
+    map: state.backTexture,
+    transparent: true,
+    alphaTest: 0.08,
+    side: THREE.FrontSide,
+    depthWrite: true
+  })
+  const mats = [edge, edge, edge, edge, frontMat, backMat]
   const mesh = new THREE.Mesh(geo, mats)
   state.cardGroup = new THREE.Group()
   state.cardGroup.add(mesh)
@@ -187,45 +202,40 @@ export function disposeStampCard(container, state) {
   state.initialized = false
 }
 
-/** 把图片画到正面（含齿孔感边框），背面浅色纸纹 */
+/** 正面直接用抠好的票面（保留透明齿孔）；背面同轮廓浅色纸，无额外边框垫层 */
 export async function paintStampFaces(imageUrl) {
   const img = await loadImage(imageUrl)
   const max = 1600
   const scale = Math.min(1, max / Math.max(img.width, img.height))
-  const iw = Math.round(img.width * scale)
-  const ih = Math.round(img.height * scale)
-  const pad = Math.max(10, Math.round(Math.min(iw, ih) * 0.045))
+  const iw = Math.max(8, Math.round(img.width * scale))
+  const ih = Math.max(8, Math.round(img.height * scale))
 
   const front = document.createElement('canvas')
-  front.width = iw + pad * 2
-  front.height = ih + pad * 2
+  front.width = iw
+  front.height = ih
   const fctx = front.getContext('2d')
-  fctx.fillStyle = '#f4efe6'
-  fctx.fillRect(0, 0, front.width, front.height)
-  // 齿孔虚线
-  fctx.strokeStyle = 'rgba(90,70,50,0.35)'
-  fctx.setLineDash([3, 4])
-  fctx.lineWidth = 1
-  fctx.strokeRect(pad * 0.45, pad * 0.45, front.width - pad * 0.9, front.height - pad * 0.9)
-  fctx.setLineDash([])
-  fctx.drawImage(img, pad, pad, iw, ih)
+  fctx.clearRect(0, 0, iw, ih)
+  fctx.drawImage(img, 0, 0, iw, ih)
 
   const back = document.createElement('canvas')
-  back.width = front.width
-  back.height = front.height
+  back.width = iw
+  back.height = ih
   const bctx = back.getContext('2d')
-  const g = bctx.createLinearGradient(0, 0, back.width, back.height)
+  bctx.clearRect(0, 0, iw, ih)
+  // 用正面 alpha 做背面纸纹遮罩，避免矩形底板露边
+  bctx.drawImage(front, 0, 0)
+  bctx.globalCompositeOperation = 'source-in'
+  const g = bctx.createLinearGradient(0, 0, iw, ih)
   g.addColorStop(0, '#ebe4d8')
-  g.addColorStop(1, '#d9d0c2')
+  g.addColorStop(1, '#d4c9b8')
   bctx.fillStyle = g
-  bctx.fillRect(0, 0, back.width, back.height)
-  bctx.fillStyle = 'rgba(80,60,40,0.06)'
-  for (let i = 0; i < 40; i++) {
-    bctx.fillRect(Math.random() * back.width, Math.random() * back.height, 2, 18)
+  bctx.fillRect(0, 0, iw, ih)
+  bctx.globalCompositeOperation = 'source-atop'
+  bctx.fillStyle = 'rgba(80,60,40,0.05)'
+  for (let i = 0; i < 28; i++) {
+    bctx.fillRect(Math.random() * iw, Math.random() * ih, 1.5, 14)
   }
-  bctx.strokeStyle = 'rgba(90,70,50,0.25)'
-  bctx.setLineDash([3, 4])
-  bctx.strokeRect(pad * 0.45, pad * 0.45, back.width - pad * 0.9, back.height - pad * 0.9)
+  bctx.globalCompositeOperation = 'source-over'
 
   return { front, back }
 }

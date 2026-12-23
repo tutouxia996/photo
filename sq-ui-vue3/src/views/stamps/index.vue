@@ -3,7 +3,7 @@
     <header class="stamps-header">
       <div>
         <h1 class="stamps-title">我的邮票</h1>
-        <p class="stamps-lead">上传扫描/拍摄图，自动分枚裁切并矫正歪斜后入库；点击可立体查看</p>
+        <p class="stamps-lead">黑底拍摄、一图一票；自动抠出齿孔边缘并矫正后入库，点击可立体查看</p>
       </div>
       <div class="header-actions">
         <el-input
@@ -45,7 +45,7 @@
     <div v-loading="loading" class="stamps-body">
       <div v-if="!loading && !list.length" class="stamps-empty">
         <p>还没有私有邮票</p>
-        <p class="hint">点击「上传邮票」，选择扫描件或照片，系统会自动裁出票面</p>
+        <p class="hint">请用黑色背景拍摄单枚邮票后上传，系统会抠出齿孔轮廓</p>
       </div>
 
       <div v-else class="stamp-grid">
@@ -120,12 +120,9 @@
               <el-button :disabled="!currentCrop?.initialQuad" @click="resetQuad">重置框选</el-button>
             </el-form-item>
             <p class="crop-hint">
-              左侧拖四角对齐票面（可纠正左右倾斜透视），右侧为矫正预览。
+              请黑底拍摄单枚邮票。左侧可拖四角微调，右侧为透明抠图预览。
               <template v-if="currentCrop?.detectEngine">
                 （{{ currentCrop.detectEngine.startsWith('local') ? '本地识别' : '模型检测' }}）
-              </template>
-              <template v-if="currentCrop?.partTotal > 1">
-                （本图第 {{ currentCrop.partIndex + 1 }}/{{ currentCrop.partTotal }} 枚）
               </template>
               确认后入库，原图单独保留。
             </p>
@@ -344,18 +341,10 @@ async function runAutoDetect() {
   try {
     const { items } = await autoCropStamps(item.file)
     if (!items?.length) throw new Error('未识别到票面')
-    if (items.length === 1) {
-      item.crop = items[0]
-      currentCrop.value = items[0]
-      draftTitle.value = queueItemTitle(item)
-      return
-    }
-    // 一图多枚：拆入队列，按阅读顺序逐枚确认
-    const expanded = items.map((crop) => ({ file: item.file, crop }))
-    cropQueue.value.splice(qIndex, 1, ...expanded)
-    currentCrop.value = expanded[0].crop
-    draftTitle.value = queueItemTitle(expanded[0])
-    ElMessage.success(`识别到 ${items.length} 枚，请拖四角核对后逐枚入库`)
+    // 约定一图一票：只取第一枚
+    item.crop = items[0]
+    currentCrop.value = items[0]
+    draftTitle.value = queueItemTitle(item)
   } catch (err) {
     ElMessage.error(err?.message || '自动识别失败，请换一张更清晰的票面图')
     currentCrop.value = null
@@ -391,8 +380,11 @@ async function applyQuadPreview(quad) {
     crop.width = result.width
     crop.height = result.height
     crop.angle = result.angle
-    crop.hasTransparent = false
+    crop.hasTransparent = !!result.hasTransparent
     crop.manualCorrected = true
+    if (result.hasTransparent && crop.sourceName && !/\.png$/i.test(crop.sourceName)) {
+      crop.sourceName = crop.sourceName.replace(/\.[^.]+$/, '') + '.png'
+    }
     // 入库用更高分辨率再算一次，预览用较快尺寸
     crop.pendingQuad = quad.map((p) => ({ x: p.x, y: p.y }))
   } catch (e) {
@@ -473,7 +465,10 @@ async function confirmCurrent() {
         done.width = hi.width
         done.height = hi.height
         done.angle = hi.angle
-        done.hasTransparent = false
+        done.hasTransparent = !!hi.hasTransparent
+        if (hi.hasTransparent) {
+          done.sourceName = (done.sourceName || 'stamp').replace(/\.[^.]+$/, '') + '.png'
+        }
       } finally {
         warping.value = false
       }
@@ -725,20 +720,27 @@ async function onBatchRemove() {
 }
 .stamp-frame {
   display: block;
-  background: #f8f3eb;
-  border: 8px solid #f8f3eb;
-  box-shadow: 0 6px 16px rgba(40, 28, 16, 0.1);
+  background:
+    linear-gradient(45deg, #e8e0d4 25%, transparent 25%),
+    linear-gradient(-45deg, #e8e0d4 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e8e0d4 75%),
+    linear-gradient(-45deg, transparent 75%, #e8e0d4 75%);
+  background-size: 12px 12px;
+  background-position: 0 0, 0 6px, 6px -6px, -6px 0;
+  background-color: #f3ebe0;
+  border: none;
+  box-shadow: 0 4px 14px rgba(40, 28, 16, 0.1);
   transition: transform 0.18s ease, box-shadow 0.18s ease;
-  outline: 1px dashed rgba(90, 68, 48, 0.28);
-  outline-offset: -5px;
   aspect-ratio: 4 / 5;
   overflow: hidden;
+  padding: 10px;
   img {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
-    background: #efe8dc;
+    background: transparent;
+    filter: drop-shadow(0 2px 6px rgba(40, 28, 16, 0.18));
   }
 }
 .stamp-caption {
