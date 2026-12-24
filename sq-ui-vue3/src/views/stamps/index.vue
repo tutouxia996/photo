@@ -3,7 +3,7 @@
     <header class="stamps-header">
       <div>
         <h1 class="stamps-title">我的邮票</h1>
-        <p class="stamps-lead">黑底拍摄、一图一票；自动抠出齿孔边缘并矫正后入库，点击可立体查看</p>
+        <p class="stamps-lead">黑底拍摄可一图多票；自动识别后逐枚核对，不准时可拖四角或新增框选</p>
       </div>
       <div class="header-actions">
         <el-input
@@ -45,7 +45,7 @@
     <div v-loading="loading" class="stamps-body">
       <div v-if="!loading && !list.length" class="stamps-empty">
         <p>还没有私有邮票</p>
-        <p class="hint">请用黑色背景拍摄单枚邮票后上传，系统会抠出齿孔轮廓</p>
+        <p class="hint">黑底拍摄后上传，系统会自动分枚抠图；识别不准时可手动框选</p>
       </div>
 
       <div v-else class="stamp-grid">
@@ -93,7 +93,10 @@
           v-if="sourcePreviewUrl && currentCrop?.editQuad?.length === 4"
           :image-src="sourcePreviewUrl"
           v-model="currentCrop.editQuad"
+          :quads="sameFileQuads"
+          :active-index="sameFileActiveIndex"
           @change="onQuadChanged"
+          @select="onSelectSiblingQuad"
         />
         <div class="crop-side">
           <div class="preview-wrap">
@@ -118,25 +121,34 @@
             <el-form-item>
               <el-button :loading="detecting" @click="reAutoDetect">重新识别</el-button>
               <el-button :disabled="!currentCrop?.initialQuad" @click="resetQuad">重置框选</el-button>
+              <el-button :disabled="!currentFile" @click="addManualStamp">新增框选</el-button>
             </el-form-item>
             <p class="crop-hint">
-              请黑底拍摄单枚邮票。左侧可拖四角微调，右侧为透明抠图预览。
+              多枚时左侧一次框出全部，点选可微调；核对无误后点「全部入库」一次写入。
               <template v-if="currentCrop?.detectEngine">
                 （{{ currentCrop.detectEngine.startsWith('local') ? '本地识别' : '模型检测' }}）
               </template>
-              确认后入库，原图单独保留。
+              <template v-if="sameFileQuads.length > 1">
+                （本图共 {{ sameFileQuads.length }} 枚）
+              </template>
+              原图会单独保留。
             </p>
           </el-form>
         </div>
       </div>
       <template #footer>
         <span class="dialog-foot">
-          <span v-if="cropQueue.length > 1" class="queue-tip">
-            队列 {{ cropIndex + 1 }} / {{ cropQueue.length }}
+          <span v-if="readyCropCount > 1" class="queue-tip">
+            将入库 {{ readyCropCount }} 枚
           </span>
-          <el-button @click="skipCurrent">跳过</el-button>
-          <el-button type="primary" :loading="saving || warping" :disabled="!currentCrop?.blob" @click="confirmCurrent">
-            确认入库
+          <el-button @click="cropVisible = false">取消</el-button>
+          <el-button
+            type="primary"
+            :loading="saving || warping"
+            :disabled="!readyCropCount"
+            @click="confirmAll"
+          >
+            {{ readyCropCount > 1 ? `全部入库（${readyCropCount}）` : '确认入库' }}
           </el-button>
         </span>
       </template>
@@ -190,6 +202,28 @@ const isAllSelected = computed(
 )
 const isIndeterminate = computed(
   () => selectedIds.value.length > 0 && selectedIds.value.length < list.value.length
+)
+
+/** 当前原图上全部识别框（一次画出） */
+const sameFileEntries = computed(() => {
+  const file = currentFile.value
+  if (!file) return []
+  return cropQueue.value
+    .map((item, queueIndex) => ({ item, queueIndex }))
+    .filter(({ item }) => item.file === file && item.crop?.editQuad?.length === 4)
+})
+const sameFileQuads = computed(() =>
+  sameFileEntries.value.map(({ item }, i) => ({
+    quad: item.crop.editQuad,
+    label: String(i + 1)
+  }))
+)
+const sameFileActiveIndex = computed(() => {
+  const idx = sameFileEntries.value.findIndex((x) => x.queueIndex === cropIndex.value)
+  return idx >= 0 ? idx : 0
+})
+const readyCropCount = computed(
+  () => cropQueue.value.filter((x) => x?.crop?.blob || x?.crop?.editQuad?.length === 4).length
 )
 
 const cropVisible = ref(false)
@@ -341,10 +375,18 @@ async function runAutoDetect() {
   try {
     const { items } = await autoCropStamps(item.file)
     if (!items?.length) throw new Error('未识别到票面')
-    // 约定一图一票：只取第一枚
-    item.crop = items[0]
-    currentCrop.value = items[0]
-    draftTitle.value = queueItemTitle(item)
+    if (items.length === 1) {
+      item.crop = items[0]
+      currentCrop.value = items[0]
+      draftTitle.value = queueItemTitle(item)
+      return
+    }
+    // 一图多枚：拆入队列，按阅读顺序逐枚确认
+    const expanded = items.map((crop) => ({ file: item.file, crop }))
+    cropQueue.value.splice(qIndex, 1, ...expanded)
+    currentCrop.value = expanded[0].crop
+    draftTitle.value = queueItemTitle(expanded[0])
+    ElMessage.success(`识别到 ${items.length} 枚，请拖四角核对后逐枚入库`)
   } catch (err) {
     ElMessage.error(err?.message || '自动识别失败，请换一张更清晰的票面图')
     currentCrop.value = null
@@ -365,6 +407,38 @@ function onQuadChanged(quad) {
   quadWarpTimer = window.setTimeout(() => {
     applyQuadPreview(quad)
   }, 180)
+}
+
+function stashCurrentDraft() {
+  const item = cropQueue.value[cropIndex.value]
+  if (!item) return
+  item.draftTitle = draftTitle.value
+  item.draftCatalog = draftCatalog.value
+  item.draftYear = draftYear.value
+}
+
+function loadItemDraft(item) {
+  draftTitle.value = item?.draftTitle || queueItemTitle(item)
+  draftCatalog.value = item?.draftCatalog || ''
+  draftYear.value = item?.draftYear ?? undefined
+}
+
+/** 点选左侧某一框 → 切换到该枚编辑/预览（不重跑识别） */
+function onSelectSiblingQuad(siblingIdx) {
+  const entry = sameFileEntries.value[siblingIdx]
+  if (!entry) return
+  const { item, queueIndex } = entry
+  if (queueIndex === cropIndex.value) return
+  stashCurrentDraft()
+  cropIndex.value = queueIndex
+  currentFile.value = item.file
+  ensureSourcePreview(item.file)
+  currentCrop.value = item.crop
+  loadItemDraft(item)
+  // 若该枚尚无预览（例如刚新增框），补一次
+  if (item.crop?.editQuad?.length === 4 && !item.crop.previewUrl) {
+    applyQuadPreview(item.crop.editQuad)
+  }
 }
 
 async function applyQuadPreview(quad) {
@@ -396,12 +470,83 @@ async function applyQuadPreview(quad) {
 
 async function reAutoDetect() {
   const item = cropQueue.value[cropIndex.value]
-  if (!item) return
-  if (item.crop) {
-    revokeCropPreview(item.crop)
-    item.crop = null
+  if (!item?.file) return
+  const file = item.file
+  // 同一原图拆出的多枚先合并回一条，再重新识别
+  const start = cropQueue.value.findIndex((x) => x.file === file)
+  if (start < 0) return
+  let end = start
+  while (end + 1 < cropQueue.value.length && cropQueue.value[end + 1].file === file) end++
+  for (let i = start; i <= end; i++) {
+    if (cropQueue.value[i]?.crop) revokeCropPreview(cropQueue.value[i].crop)
   }
+  cropQueue.value.splice(start, end - start + 1, { file, crop: null })
+  cropIndex.value = start
+  currentCrop.value = null
   await runAutoDetect()
+}
+
+/** 识别漏票时：在当前原图上新增一枚居中框，可拖四角后入库 */
+async function addManualStamp() {
+  const file = currentFile.value
+  if (!file) return
+  const nat = currentCrop.value?.naturalSize
+  let nw = nat?.w
+  let nh = nat?.h
+  if (!nw || !nh) {
+    const url = sourcePreviewUrl.value || URL.createObjectURL(file)
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image()
+        el.onload = () => resolve(el)
+        el.onerror = () => reject(new Error('原图加载失败'))
+        el.src = url
+      })
+      nw = img.naturalWidth
+      nh = img.naturalHeight
+    } finally {
+      if (!sourcePreviewUrl.value) URL.revokeObjectURL(url)
+    }
+  }
+  const m = Math.min(nw, nh) * 0.18
+  const editQuad = [
+    { x: m, y: m },
+    { x: nw - m, y: m },
+    { x: nw - m, y: nh - m },
+    { x: m, y: nh - m }
+  ]
+  const baseName = (file.name || 'stamp').replace(/\.[^.]+$/, '')
+  const crop = {
+    blob: null,
+    previewUrl: null,
+    width: 0,
+    height: 0,
+    angle: 0,
+    hasTransparent: false,
+    detectEngine: 'manual',
+    editQuad,
+    initialQuad: editQuad.map((p) => ({ x: p.x, y: p.y })),
+    naturalSize: { w: nw, h: nh },
+    analysisSize: { w: nw, h: nh },
+    sourceName: `${baseName}-manual.png`,
+    manualCorrected: true
+  }
+  const insertAt = cropIndex.value + 1
+  cropQueue.value.splice(insertAt, 0, { file, crop })
+  // 刷新同文件 part 序号
+  const siblings = cropQueue.value.filter((x) => x.file === file)
+  siblings.forEach((x, i) => {
+    if (!x.crop) return
+    x.crop.partIndex = i
+    x.crop.partTotal = siblings.length
+  })
+  cropIndex.value = insertAt
+  currentCrop.value = crop
+  draftTitle.value = queueItemTitle(cropQueue.value[insertAt])
+  draftCatalog.value = ''
+  draftYear.value = undefined
+  await applyQuadPreview(editQuad)
+  ElMessage.success('已新增一枚，请拖四角对齐票面')
 }
 
 function resetCropQueue() {
@@ -445,64 +590,93 @@ async function skipCurrent() {
 /** 同一原图多枚入库时复用已上传的 originalUrl，避免重复覆盖语义 */
 const originalUploadCache = new WeakMap()
 
-async function confirmCurrent() {
-  if (!currentCrop.value?.blob && !currentCrop.value?.editQuad) {
+async function prepareCropBlob(file, done) {
+  if (file && done.manualCorrected && done.editQuad?.length === 4) {
+    const hi = await applyManualQuadCrop(file, done.editQuad, { maxEdge: 3200 })
+    if (done.previewUrl) URL.revokeObjectURL(done.previewUrl)
+    done.blob = hi.blob
+    done.previewUrl = hi.previewUrl
+    done.width = hi.width
+    done.height = hi.height
+    done.angle = hi.angle
+    done.hasTransparent = !!hi.hasTransparent
+    if (hi.hasTransparent) {
+      done.sourceName = (done.sourceName || 'stamp').replace(/\.[^.]+$/, '') + '.png'
+    }
+  }
+  if (!done.blob && done.editQuad?.length === 4 && file) {
+    const hi = await applyManualQuadCrop(file, done.editQuad, { maxEdge: 3200 })
+    done.blob = hi.blob
+    done.previewUrl = hi.previewUrl
+    done.width = hi.width
+    done.height = hi.height
+    done.angle = hi.angle
+    done.hasTransparent = !!hi.hasTransparent
+    if (hi.hasTransparent) {
+      done.sourceName = (done.sourceName || 'stamp').replace(/\.[^.]+$/, '') + '.png'
+    }
+  }
+  if (!done.blob) throw new Error('票面尚未生成，请稍候或拖动四角')
+}
+
+async function saveQueueItem(item) {
+  const done = item.crop
+  const origFile = item.file
+  if (!done) throw new Error('缺少裁切结果')
+  await prepareCropBlob(origFile, done)
+
+  let originalUrl = null
+  if (origFile) {
+    if (originalUploadCache.has(origFile)) {
+      originalUrl = originalUploadCache.get(origFile)
+    } else {
+      const origUp = await uploadOriginalFile(origFile)
+      originalUrl = origUp.fileName || origUp.url
+      originalUploadCache.set(origFile, originalUrl)
+    }
+  }
+  const uploaded = await uploadBlob(done.blob, done.sourceName || origFile?.name || 'stamp.jpg')
+  const title = item.draftTitle || queueItemTitle(item) || '未命名邮票'
+  await addMyStamp({
+    title,
+    catalogNo: item.draftCatalog || '',
+    issueYear: item.draftYear || null,
+    imageUrl: uploaded.fileName || uploaded.url,
+    thumbUrl: uploaded.fileName || uploaded.url,
+    originalUrl,
+    width: done.width,
+    height: done.height
+  })
+  revokeCropPreview(done)
+  item.crop = null
+}
+
+/** 一次入库队列中全部已识别票面 */
+async function confirmAll() {
+  stashCurrentDraft()
+  const pending = cropQueue.value.filter((x) => x?.crop?.blob || x?.crop?.editQuad?.length === 4)
+  if (!pending.length) {
     ElMessage.warning('请等待自动识别完成')
     return
   }
   saving.value = true
+  warping.value = true
+  let ok = 0
   try {
-    const done = currentCrop.value
-    const origFile = currentFile.value
-    // 仅当用户拖过四角时，按框选做高分辨率透视矫正；未改动则保留自动识别结果
-    if (origFile && done.manualCorrected && done.editQuad?.length === 4) {
-      warping.value = true
-      try {
-        const hi = await applyManualQuadCrop(origFile, done.editQuad, { maxEdge: 3200 })
-        if (done.previewUrl) URL.revokeObjectURL(done.previewUrl)
-        done.blob = hi.blob
-        done.previewUrl = hi.previewUrl
-        done.width = hi.width
-        done.height = hi.height
-        done.angle = hi.angle
-        done.hasTransparent = !!hi.hasTransparent
-        if (hi.hasTransparent) {
-          done.sourceName = (done.sourceName || 'stamp').replace(/\.[^.]+$/, '') + '.png'
-        }
-      } finally {
-        warping.value = false
-      }
+    for (const item of pending) {
+      await saveQueueItem(item)
+      ok++
     }
-    let originalUrl = null
-    if (origFile) {
-      if (originalUploadCache.has(origFile)) {
-        originalUrl = originalUploadCache.get(origFile)
-      } else {
-        const origUp = await uploadOriginalFile(origFile)
-        originalUrl = origUp.fileName || origUp.url
-        originalUploadCache.set(origFile, originalUrl)
-      }
-    }
-    const uploaded = await uploadBlob(done.blob, done.sourceName || origFile?.name || 'stamp.jpg')
-    await addMyStamp({
-      title: draftTitle.value || '未命名邮票',
-      catalogNo: draftCatalog.value || '',
-      issueYear: draftYear.value || null,
-      imageUrl: uploaded.fileName || uploaded.url,
-      thumbUrl: uploaded.fileName || uploaded.url,
-      originalUrl,
-      width: done.width,
-      height: done.height
-    })
-    ElMessage.success(done.manualCorrected ? '已入库（手动框选矫正 + 原图已保留）' : '已入库（原图已保留）')
-    revokeCropPreview(done)
-    const item = cropQueue.value[cropIndex.value]
-    if (item) item.crop = null
-    currentCrop.value = null
-    await openCropAt(cropIndex.value + 1)
+    ElMessage.success(ok > 1 ? `已全部入库 ${ok} 枚` : '已入库（原图已保留）')
+    cropVisible.value = false
+    resetCropQueue()
+    await loadList()
   } catch (e) {
-    if (e?.message) ElMessage.error(e.message)
+    if (e?.message) ElMessage.error(ok ? `已入库 ${ok} 枚后失败：${e.message}` : e.message)
+    // 失败时刷新列表，保留未入库项继续改
+    await loadList()
   } finally {
+    warping.value = false
     saving.value = false
   }
 }

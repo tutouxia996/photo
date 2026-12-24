@@ -1539,7 +1539,7 @@ function cutoutStampOnBlack(sourceCanvas) {
   const hard = Math.max(bgL + 22, 48)
   const full = Math.max(hard + 38, 100)
 
-  // 二值前景
+  // 二值前景：轻度开运算去噪，只取最大主票（避免强开切断毛发/文字）
   const mask = new Uint8Array(w * h)
   for (let i = 0; i < luma.length; i++) mask[i] = luma[i] > hard ? 1 : 0
   const opened = morphOpenProper(mask, w, h, 1)
@@ -1551,20 +1551,106 @@ function cutoutStampOnBlack(sourceCanvas) {
   const bin = new Uint8Array(w * h)
   for (let i = 0; i < filled.n; i++) bin[filled.ys[i] * w + filled.xs[i]] = 1
 
-  // 估算齿带宽度，核心不透明（分次小半径腐蚀，避免大核卡顿）
-  const tooth = Math.max(4, Math.min(18, Math.round(0.034 * Math.min(w, h))))
-  let core = bin
-  const erodeSteps = Math.max(1, Math.ceil(tooth / 2))
-  for (let s = 0; s < erodeSteps; s++) core = morphErode(core, w, h, 2)
-  let paperSum = 0
-  let paperN = 0
-  for (let i = 0; i < luma.length; i++) {
-    if (!core[i]) continue
-    paperSum += luma[i]
-    paperN++
+  // 先把暗色图稿并进主票（从亮票纸膨胀），再按「齿深」内缩做保护区
+  const artFloor = bgL + 12
+  let body = bin.slice()
+  for (let iter = 0; iter < 14; iter++) {
+    const dil = morphDilate(body, w, h, 1)
+    let changed = false
+    for (let i = 0; i < body.length; i++) {
+      if (!dil[i] || body[i]) continue
+      if (luma[i] > artFloor && luma[i] < 252) {
+        body[i] = 1
+        changed = true
+      }
+    }
+    if (!changed) break
   }
-  const paperL = paperN > 0 ? paperSum / paperN : 175
-  const valleyThr = Math.min(Math.max(bgL + 28, paperL - 55), paperL - 30)
+  // 内容保护区：按边长估计平均齿深内缩（与服务端凸包齿深同思路）
+  const inset = Math.max(2, Math.min(10, Math.round(0.016 * Math.min(w, h))))
+  let core = body
+  const erodeSteps = Math.max(1, Math.ceil(inset / 2))
+  for (let s = 0; s < erodeSteps; s++) core = morphErode(core, w, h, 2)
+  // 保护区外只清拍摄黑底；票纸/彩墨/暗毛保留；外圈再松一点清黑边
+  const bgThr = Math.min(Math.max(bgL + 22, 44), hard + 6)
+  const bgThrLoose = Math.min(Math.max(bgL + 34, 56), hard + 18)
+
+  const alpha = new Uint8Array(w * h)
+  for (let i = 0; i < luma.length; i++) {
+    const yv = luma[i]
+    const px = i * 4
+    const chroma = Math.max(data[px], data[px + 1], data[px + 2]) - Math.min(data[px], data[px + 1], data[px + 2])
+    const isContent = (yv > hard && yv < 252) || chroma >= 18 || (yv > bgL + 10 && chroma >= 12)
+    const isPhotoBg = yv <= bgThr && chroma < 22
+    if (core[i]) alpha[i] = 255
+    else if (body[i] && !(isPhotoBg && !isContent)) alpha[i] = 255
+  }
+
+  // 从外向内剥离齿孔外黑边（多趟）
+  for (let pass = 0; pass < 7; pass++) {
+    const next = alpha.slice()
+    let changed = false
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x
+        if (!alpha[i] || core[i]) continue
+        const px = i * 4
+        const yv = luma[i]
+        const chroma = Math.max(data[px], data[px + 1], data[px + 2]) - Math.min(data[px], data[px + 1], data[px + 2])
+        const isContent = (yv > hard && yv < 252) || chroma >= 18 || (yv > bgL + 10 && chroma >= 12)
+        if (isContent) continue
+        if (!(yv <= bgThrLoose && chroma < 28)) continue
+        let touchOut = false
+        for (let dy = -2; dy <= 2 && !touchOut; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = x + dx
+            const ny = y + dy
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h || !alpha[ny * w + nx]) {
+              touchOut = true
+              break
+            }
+          }
+        }
+        if (!touchOut) continue
+        next[i] = 0
+        changed = true
+      }
+    }
+    for (let i = 0; i < alpha.length; i++) alpha[i] = next[i]
+    if (!changed) break
+  }
+
+  // 最外圈：只抠非图稿的黑底/中灰晕边，齿孔内侧猫毛保留
+  {
+    const brightPaper = Math.max(hard + 40, 125)
+    const next = alpha.slice()
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x
+        if (!alpha[i] || core[i]) continue
+        const px = i * 4
+        const yv = luma[i]
+        const chroma = Math.max(data[px], data[px + 1], data[px + 2]) - Math.min(data[px], data[px + 1], data[px + 2])
+        const isContent = (yv > hard && yv < 252) || chroma >= 16 || (yv > bgL + 8 && chroma >= 10)
+        if (isContent) continue
+        const aaGray = yv >= Math.max(hard - 8, 35) && yv < brightPaper && chroma < 14
+        const photoBg = yv <= bgThrLoose && chroma < 18
+        let touchOut = false
+        for (let dy = -1; dy <= 1 && !touchOut; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx
+            const ny = y + dy
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h || !alpha[ny * w + nx]) {
+              touchOut = true
+              break
+            }
+          }
+        }
+        if (touchOut && (aaGray || photoBg)) next[i] = 0
+      }
+    }
+    for (let i = 0; i < alpha.length; i++) alpha[i] = next[i]
+  }
 
   const out = document.createElement('canvas')
   out.width = w
@@ -1575,25 +1661,14 @@ function cutoutStampOnBlack(sourceCanvas) {
 
   for (let i = 0; i < luma.length; i++) {
     const px = i * 4
-    const yv = luma[i]
-    let a = 0
-    if (core[i]) {
-      a = 255
-    } else if (bin[i]) {
-      if (yv <= hard || yv < valleyThr) a = 0
-      else a = Math.round(Math.min(1, Math.max(0, (yv - hard) / (full - hard))) * 255)
-    }
-    // 弱半透明直接掐掉，避免包围盒外圈米色雾边被看成「底板」
-    if (a < 46) {
+    if (!alpha[i]) {
       od[px] = od[px + 1] = od[px + 2] = od[px + 3] = 0
       continue
     }
-    // 半透明齿缘去黑（假定背景近黑）
-    const f = Math.max(a / 255, 0.22)
-    od[px] = Math.min(255, Math.round(data[px] / f))
-    od[px + 1] = Math.min(255, Math.round(data[px + 1] / f))
-    od[px + 2] = Math.min(255, Math.round(data[px + 2] / f))
-    od[px + 3] = a
+    od[px] = data[px]
+    od[px + 1] = data[px + 1]
+    od[px + 2] = data[px + 2]
+    od[px + 3] = 255
   }
   octx.putImageData(outImg, 0, 0)
 
@@ -1612,11 +1687,10 @@ function cutoutStampOnBlack(sourceCanvas) {
     }
   }
   if (maxX <= minX || maxY <= minY) return { canvas: out, hasTransparent: true }
-  const pad = Math.max(1, Math.round(0.008 * Math.max(w, h)))
-  const x0 = Math.max(0, minX - pad)
-  const y0 = Math.max(0, minY - pad)
-  const tw = Math.min(w, maxX + 1 + pad) - x0
-  const th = Math.min(h, maxY + 1 + pad) - y0
+  const x0 = Math.max(0, minX)
+  const y0 = Math.max(0, minY)
+  const tw = Math.min(w, maxX + 1) - x0
+  const th = Math.min(h, maxY + 1) - y0
   const trimmed = document.createElement('canvas')
   trimmed.width = tw
   trimmed.height = th
@@ -1708,7 +1782,7 @@ function cropByFrameOrQuad(canvas, frame) {
     }
     const bw = Math.max(8, maxX - minX)
     const bh = Math.max(8, maxY - minY)
-    const m = Math.max(4, Math.round(Math.max(bw, bh) * 0.03))
+    const m = Math.max(2, Math.round(Math.max(bw, bh) * 0.012))
     rough = cropCanvas(
       work,
       Math.max(0, Math.floor(minX) - m),
@@ -1737,8 +1811,8 @@ function framesFromServerRegions(regions, srcW, srcH, canvasW, canvasH) {
     if (![x1, y1, x2, y2].every(Number.isFinite) || x2 - x1 < 8 || y2 - y1 < 8) continue
     const bw = x2 - x1
     const bh = y2 - y1
-    // 只微扩，齿孔贴边交给 refineTightStamp
-    const expand = 0.02
+    // 只微扩齿孔余量，避免吃进邻票
+    const expand = 0.008
     x1 = Math.max(0, x1 - bw * expand)
     y1 = Math.max(0, y1 - bh * expand)
     x2 = Math.min(canvasW, x2 + bw * expand)
@@ -1863,8 +1937,8 @@ async function exportFramesAsItems(canvas, frames, metaBase, sourceName, engine)
 }
 
 /**
- * 自动裁剪：约定一图一票、黑底拍摄。返回 { items: CropResult[] }（最多 1 枚）
- * 优先后端抠图，失败回退本地黑底透明抠图。
+ * 自动裁剪：支持一图多枚。返回 { items: CropResult[] }
+ * 优先后端多框检测 + 黑底齿孔抠图；失败回退本地启发式。
  * @param {File|Blob|string} fileOrUrl
  * @param {{ maxEdge?: number, skipServer?: boolean }} opts
  */
@@ -1895,7 +1969,7 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
     ctx.drawImage(img, 0, 0, w, h)
     const { data } = ctx.getImageData(0, 0, w, h)
 
-    // 0) 后端模型检测（仅 File/Blob）——只取第一枚
+    // 0) 后端模型检测（仅 File/Blob）——保留全部枚
     if (!opts.skipServer && typeof fileOrUrl !== 'string' && typeof FormData !== 'undefined') {
       try {
         const { detectStamps } = await import('@/api/stamps/detect')
@@ -1904,14 +1978,14 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
         const serverCrops = payload?.crops || []
         if (serverCrops.length >= 1) {
           const items = await exportServerCropsAsItems(
-            serverCrops.slice(0, 1),
+            serverCrops,
             metaBase,
             sourceName,
             `${payload?.engine || 'server'}-crop`
           )
-          if (items.length) return { items: items.slice(0, 1) }
+          if (items.length) return { items }
         }
-        const serverRegions = (payload?.regions || []).slice(0, 1)
+        const serverRegions = payload?.regions || []
         const frames = framesFromServerRegions(
           serverRegions,
           payload?.width || img.width,
@@ -1922,22 +1996,28 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
         if (frames.length >= 1) {
           const items = await exportFramesAsItems(
             canvas,
-            frames.slice(0, 1),
+            frames,
             metaBase,
             sourceName,
             payload?.engine || 'server'
           )
-          if (items.length) return { items: items.slice(0, 1) }
+          if (items.length) return { items }
         }
       } catch {
         // 服务不可用 → 本地回退
       }
     }
 
-    // 1) 本地：整图黑底抠图优先（一图一票）
+    // 1) 本地多枚区域
     const regions = detectStampRegions(data, w, h)
-    let frame = regions.length ? regions[0] : null
-    if (!frame) frame = detectFrameQuad(data, w, h)
+    if (regions.length >= 2) {
+      const items = await exportFramesAsItems(canvas, regions, metaBase, sourceName, 'local-multi')
+      if (items.length >= 2) return { items }
+    }
+
+    // 2) 单枚：印刷框 / 单区域 / AABB
+    let frame = detectFrameQuad(data, w, h)
+    if (!frame && regions.length === 1) frame = regions[0]
     if (!frame) {
       const rough = detectStampRect(data, w, h)
       const pad = Math.round(Math.max(rough.w, rough.h) * 0.25)
@@ -1955,7 +2035,6 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
       }
     }
 
-    // 黑底整图：没有框时用全图微缩边距
     if (!frame) {
       const m = Math.round(Math.min(w, h) * 0.02)
       frame = {
@@ -1997,7 +2076,7 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
     const item = await exportCropResult(out, angle, {
       ...metaBase,
       sourceName: partSourceName(sourceName, 0, 1, hasTransparent ? '.png' : undefined),
-      detectEngine: 'local-black',
+      detectEngine: 'local',
       editQuad,
       initialQuad: cloneQuad(editQuad),
       hasTransparent: !!hasTransparent

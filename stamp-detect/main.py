@@ -299,12 +299,12 @@ def detect_classical(rgb: np.ndarray) -> list[dict[str, Any]]:
             xs, ys = box_full[:, 0], box_full[:, 1]
             x1, x2 = float(xs.min()), float(xs.max())
             y1, y2 = float(ys.min()), float(ys.max())
-            # 微扩，贴齿孔由前端 refine 完成
+            # 微扩够齿孔即可；过大易吃进邻票
             bw, bh = x2 - x1, y2 - y1
-            x1 = max(0, x1 - bw * 0.015)
-            y1 = max(0, y1 - bh * 0.015)
-            x2 = min(w - 1, x2 + bw * 0.015)
-            y2 = min(h - 1, y2 + bh * 0.015)
+            x1 = max(0, x1 - bw * 0.008)
+            y1 = max(0, y1 - bh * 0.008)
+            x2 = min(w - 1, x2 + bw * 0.008)
+            y2 = min(h - 1, y2 + bh * 0.008)
             ang = top_edge_angle(box)
             cands.append(
                 {
@@ -325,15 +325,16 @@ def detect_classical(rgb: np.ndarray) -> list[dict[str, Any]]:
             c.pop("_area", None)
         return sort_reading_order(nms_xyxy(cands))
 
-    # A 深色底
+    # A 深色底（一图多票优先）
     if dark_frac > 0.18:
         paper = ((luma > 55) & (luma < 250)).astype(np.uint8) * 255
         k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
         mask = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, k)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
         # aspect 放宽到 3.8：竖长票（如青花瓷）约 2.1～3.0
-        regions = to_regions(_components_from_mask(mask), 0.025, 0.32, 0.65, 3.8, 0.9)
-        if len(regions) >= 2:
+        # cover 放宽：多枚时单枚占比可能很小，单枚时又可能较大
+        regions = to_regions(_components_from_mask(mask), 0.012, 0.55, 0.55, 3.8, 0.9)
+        if regions:
             return regions
 
     # B 彩色图稿：白边扩张保证分枚完整，贴齿孔由前端 refine
@@ -345,8 +346,8 @@ def detect_classical(rgb: np.ndarray) -> list[dict[str, Any]]:
     for _ in range(14):
         dil = cv2.dilate(grow, np.ones((3, 3), np.uint8))
         grow = np.where((dil > 0) & ((grow > 0) | (paper > 0)), 255, 0).astype(np.uint8)
-    regions = to_regions(_components_from_mask(grow), 0.015, 0.28, 0.55, 3.5, 0.8)
-    if len(regions) >= 2:
+    regions = to_regions(_components_from_mask(grow), 0.012, 0.45, 0.5, 3.5, 0.8)
+    if regions:
         return regions
 
     # C 单枚岛
@@ -406,21 +407,6 @@ def _is_black_bg(rgb: np.ndarray) -> bool:
     return float(np.mean(luma < 55)) > 0.18 or float(np.median(border)) < 55
 
 
-def pick_single_region(regions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """约定：一图一票，只保留最优框。"""
-    if not regions:
-        return []
-    if len(regions) == 1:
-        return regions
-    return [
-        max(
-            regions,
-            key=lambda r: float(r.get("score") or 0)
-            * max(1.0, (float(r["x2"]) - float(r["x1"])) * (float(r["y2"]) - float(r["y1"]))),
-        )
-    ]
-
-
 @app.post("/detect")
 async def detect(file: UploadFile = File(...)):
     raw = await file.read()
@@ -433,8 +419,13 @@ async def detect(file: UploadFile = File(...)):
     h, w = rgb.shape[:2]
     black_bg = _is_black_bg(rgb)
 
-    # 黑底单票：整图作为 ROI，由 crop_refine 抠齿孔（比多框检测更稳）
-    if black_bg:
+    # 一图可多票：YOLO + 经典分割竞选，保留全部框
+    world = detect_yolo_world(rgb)
+    classical = detect_classical(rgb)
+    regions, engine = merge_prefer_better(world, classical)
+
+    # 黑底但未检出：整图回退单枚，仍走齿孔抠图
+    if not regions and black_bg:
         margin_x = max(2, int(0.01 * w))
         margin_y = max(2, int(0.01 * h))
         regions = [
@@ -443,16 +434,11 @@ async def detect(file: UploadFile = File(...)):
                 "y1": float(margin_y),
                 "x2": float(w - 1 - margin_x),
                 "y2": float(h - 1 - margin_y),
-                "score": 1.0,
+                "score": 0.4,
                 "angleDeg": 0.0,
             }
         ]
-        engine = "black-bg-single"
-    else:
-        world = detect_yolo_world(rgb)
-        classical = detect_classical(rgb)
-        regions, engine = merge_prefer_better(world, classical)
-        regions = pick_single_region(regions)
+        engine = "black-bg-fallback"
 
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     for r in regions:

@@ -89,43 +89,254 @@ def _fill_mask_holes(mask: np.ndarray, border_guard: int = 0) -> np.ndarray:
     return keep
 
 
-def _carve_convexity_valleys(mask: np.ndarray, min_depth: float | None = None) -> np.ndarray:
+def _tooth_depth_stats(mask: np.ndarray) -> tuple[float, float, list[tuple[int, int, float]]]:
     """
-    轻量挖齿孔谷：只在足够深的凸包缺陷谷底清一小圆。
-    禁止沿弦切线，避免把白边抠成图稿剪影。
+    用凸包缺陷估计齿孔深度。
+    返回 (平均深度, 偏深分位深度, [(fx,fy,depth), ...])。
     """
     bin_m = (mask > 0).astype(np.uint8) * 255
     cnt = _largest_contour(bin_m)
     if cnt is None or len(cnt) < 8:
-        return bin_m
-    peri = float(cv2.arcLength(cnt, True))
-    if min_depth is None:
-        min_depth = max(3.5, 0.006 * peri)
+        return 0.0, 0.0, []
     hull = cv2.convexHull(cnt, returnPoints=False)
     if hull is None or len(hull) < 3:
-        return bin_m
+        return 0.0, 0.0, []
     try:
         defects = cv2.convexityDefects(cnt, hull)
     except cv2.error:
-        return bin_m
+        return 0.0, 0.0, []
     if defects is None:
-        return bin_m
-    out = bin_m.copy()
-    rows = defects.reshape(-1, 4)
-    max_rad = max(3, int(round(0.012 * peri)))
-    for item in rows:
+        return 0.0, 0.0, []
+    peri = float(cv2.arcLength(cnt, True))
+    min_d = max(2.0, 0.004 * peri)
+    depths: list[float] = []
+    pts: list[tuple[int, int, float]] = []
+    for item in defects.reshape(-1, 4):
         f = int(item[2])
         depth = float(item[3]) / 256.0
-        if depth < min_depth or f < 0 or f >= len(cnt):
+        if depth < min_d or f < 0 or f >= len(cnt):
             continue
         fx, fy = int(cnt[f][0][0]), int(cnt[f][0][1])
-        rad = int(np.clip(round(depth * 0.45), 2, max_rad))
-        cv2.circle(out, (fx, fy), rad, 0, -1)
+        depths.append(depth)
+        pts.append((fx, fy, depth))
+    if not depths:
+        return 0.0, 0.0, []
+    avg = float(np.mean(depths))
+    deep = float(np.percentile(depths, 75))
+    return avg, deep, pts
+
+
+def _is_stamp_content(luma: np.ndarray, chroma: np.ndarray, bg_l: float, hard: float) -> np.ndarray:
+    """票纸或有色彩的图稿（猫毛/印刷色）——保护区外也不得当黑底抠掉。"""
+    paper = (luma > hard) & (luma < 252)
+    tinted = chroma >= 16.0
+    # 暗色猫毛：彩度阈值略降，避免齿缘褐毛被当灰边
+    dark_art = (luma > bg_l + 8.0) & (chroma >= 10.0)
+    return paper | tinted | dark_art
+
+
+def _is_rim_keep_content(luma: np.ndarray, chroma: np.ndarray, bg_l: float, hard: float) -> np.ndarray:
+    """
+    齿缘最外圈「可保留」判定：必须是够亮的票纸或明显彩墨/暗色图稿。
+    中灰抗锯齿边（黑底+白纸混合）不算内容，应抠掉。
+    """
+    bright_paper = (luma >= max(hard + 40.0, 125.0)) & (luma < 252)
+    tinted = chroma >= 18.0
+    dark_art = (luma > bg_l + 14.0) & (chroma >= 14.0)
+    return bright_paper | tinted | dark_art
+
+
+def _is_aa_gray_fringe(luma: np.ndarray, chroma: np.ndarray, hard: float) -> np.ndarray:
+    """黑底与白纸混合的中灰晕边。"""
+    lo = max(hard - 8.0, 35.0)
+    hi = max(hard + 55.0, 130.0)
+    return (luma >= lo) & (luma < hi) & (chroma < 22.0)
+
+
+def _is_photo_black_bg(
+    luma: np.ndarray, chroma: np.ndarray, bg_l: float, hard: float, loose: bool = False
+) -> np.ndarray:
+    """仅识别拍摄黑底残边（低亮+低彩），避免误伤暗色猫毛。"""
+    if loose:
+        # 外圈剥离用：抬高阈值，清掉齿孔外抬亮/压缩后的黑边
+        thr = min(max(bg_l + 34.0, 56.0), hard + 18.0)
+        return (luma <= thr) & (chroma < 28.0)
+    thr = min(max(bg_l + 22.0, 44.0), hard + 6.0)
+    return (luma <= thr) & (chroma < 22.0)
+
+
+def _drop_dark_outside_specks(
+    alpha: np.ndarray, luma: np.ndarray, chroma: np.ndarray, bg_l: float, hard: float
+) -> np.ndarray:
+    """丢掉主票外的暗色碎岛（齿孔外侧没抠干净的黑点）。"""
+    bin_m = (alpha > 0).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
+    if n <= 2:
+        return (bin_m * 255).astype(np.uint8)
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    main_area = float(stats[largest, cv2.CC_STAT_AREA])
+    out = (labels == largest).astype(np.uint8) * 255
+    for i in range(1, n):
+        if i == largest:
+            continue
+        area = float(stats[i, cv2.CC_STAT_AREA])
+        ys, xs = np.where(labels == i)
+        mean_l = float(np.mean(luma[ys, xs])) if len(xs) else 0.0
+        mean_c = float(np.mean(chroma[ys, xs])) if len(xs) else 0.0
+        # 小碎块 / 整体偏黑灰 → 丢掉
+        if area < 0.02 * main_area or area < 120:
+            continue
+        if mean_l < max(hard + 10.0, 70.0) and mean_c < 28.0:
+            continue
+        if area >= 0.08 * main_area:
+            out[labels == i] = 255
+    return out
+
+
+def _tooth_safe_core(mask: np.ndarray) -> tuple[np.ndarray, float]:
+    """
+    按齿孔平均深度内缩，得到内容保护区。
+    偏保守：多用平均深、少用最深，避免把近缘图稿（猫尾）留在齿带里被误抠。
+    """
+    bin_m = (mask > 0).astype(np.uint8) * 255
+    h, w = bin_m.shape[:2]
+    avg_d, deep_d, _ = _tooth_depth_stats(bin_m)
+    if avg_d <= 0.5:
+        inset = max(2, int(round(0.012 * min(h, w))))
+    else:
+        inset = int(round(0.85 * avg_d + 0.15 * deep_d))
+        inset = int(np.clip(inset, 2, max(3, int(0.045 * min(h, w)))))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (inset * 2 + 1, inset * 2 + 1))
+    core = cv2.erode(bin_m, k, iterations=1)
+    if float(np.mean(core > 0)) < 0.03:
+        k2 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        core = cv2.erode(bin_m, k2, iterations=1)
+    return core, float(inset)
+
+
+def _lock_core_opaque(alpha: np.ndarray, core: np.ndarray | None) -> np.ndarray:
+    """保护区严禁抠：像素强制不透明。"""
+    if core is None or not np.any(core):
+        return alpha
+    out = alpha.copy()
+    out[core > 0] = 255
+    return out
+
+
+def _carve_tooth_valleys_outside_core(
+    mask: np.ndarray,
+    core: np.ndarray,
+    min_depth: float | None = None,
+    luma: np.ndarray | None = None,
+    chroma: np.ndarray | None = None,
+    bg_l: float = 0.0,
+    hard: float = 48.0,
+) -> np.ndarray:
+    """只在保护区外挖齿谷；圆斑不得侵入保护区，也不得抠掉票纸/图稿。"""
+    bin_m = (mask > 0).astype(np.uint8) * 255
+    avg_d, deep_d, pts = _tooth_depth_stats(bin_m)
+    if not pts:
+        return _lock_core_opaque(bin_m, core)
+    if min_depth is None:
+        min_depth = max(2.0, 0.4 * avg_d if avg_d > 0 else 2.5)
+    out = bin_m.copy()
+    peri = float(np.hypot(*bin_m.shape[:2])) * 2.5
+    max_rad = max(4, int(round(0.016 * peri)))
+    content = None
+    if luma is not None and chroma is not None:
+        content = _is_stamp_content(luma, chroma, bg_l, hard)
+    for fx, fy, depth in pts:
+        if depth < min_depth:
+            continue
+        if 0 <= fy < core.shape[0] and 0 <= fx < core.shape[1] and core[fy, fx] > 0:
+            continue
+        # 谷底点本身若是图稿，跳过（避免在猫毛上挖洞）
+        if content is not None and content[fy, fx]:
+            continue
+        rad = int(np.clip(round(depth * 0.5), 2, max_rad))
+        blob = np.zeros_like(out)
+        cv2.circle(blob, (fx, fy), rad, 255, -1)
+        blob[core > 0] = 0
+        if content is not None:
+            blob[content] = 0
+        # 圆内只清非图稿；进一步限制为近黑，避免误伤中灰票纸
+        if luma is not None and chroma is not None:
+            blob[~_is_photo_black_bg(luma, chroma, bg_l, hard, loose=True)] = 0
+        out[blob > 0] = 0
+    out = _lock_core_opaque(out, core)
     n, labels, stats, _ = cv2.connectedComponentsWithStats((out > 0).astype(np.uint8), connectivity=8)
     if n > 1:
         largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        out = (labels == largest).astype(np.uint8) * 255
+        kept = (labels == largest).astype(np.uint8) * 255
+        out = _lock_core_opaque(kept, core)
     return out
+
+
+def _scrub_black_band_outside_core(
+    alpha: np.ndarray,
+    core: np.ndarray,
+    luma: np.ndarray,
+    chroma: np.ndarray,
+    bg_l: float,
+    hard: float,
+) -> np.ndarray:
+    """
+    保护区外只清「拍摄黑底」；票纸/彩墨/暗色猫毛一律保留。
+    """
+    out = alpha.copy()
+    band = (out > 0) & (core == 0)
+    content = _is_stamp_content(luma, chroma, bg_l, hard)
+    true_bg = band & _is_photo_black_bg(luma, chroma, bg_l, hard) & (~content)
+    out[true_bg] = 0
+    return _lock_core_opaque(out, core)
+
+
+def _peel_outer_black_fringe(
+    alpha: np.ndarray,
+    core: np.ndarray,
+    luma: np.ndarray,
+    chroma: np.ndarray,
+    bg_l: float,
+    hard: float,
+    max_depth: float = 6.0,
+    passes: int = 6,
+) -> np.ndarray:
+    """
+    从轮廓外向内剥离齿孔外黑边与抗锯齿灰边。
+    严禁误伤票面图稿（含齿孔内侧暗色猫毛）：只抠真黑底/中灰晕边。
+    """
+    out = alpha.copy()
+    content = _is_stamp_content(luma, chroma, bg_l, hard)
+    aa = _is_aa_gray_fringe(luma, chroma, hard)
+    k3 = np.ones((3, 3), np.uint8)
+    k5 = np.ones((5, 5), np.uint8)
+    for _ in range(max(1, passes)):
+        binary = (out > 0).astype(np.uint8) * 255
+        dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
+        touch = cv2.dilate((out == 0).astype(np.uint8) * 255, k5) > 0
+        ring = (out > 0) & (core == 0) & (~content) & ((dist_in <= max_depth) | touch)
+        kill = ring & (
+            _is_photo_black_bg(luma, chroma, bg_l, hard, loose=True) | aa
+        )
+        if not np.any(kill):
+            break
+        out[kill] = 0
+
+    # 最外圈：只抠非图稿的黑底/灰晕，不动猫毛等 content
+    binary = (out > 0).astype(np.uint8) * 255
+    dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
+    outer = (out > 0) & (core == 0) & (dist_in <= 2.0) & (~content)
+    out[outer & (_is_photo_black_bg(luma, chroma, bg_l, hard, loose=True) | aa)] = 0
+    touch = cv2.dilate((out == 0).astype(np.uint8) * 255, k3) > 0
+    extra = (out > 0) & (core == 0) & touch & (~content)
+    out[extra & (aa | _is_photo_black_bg(luma, chroma, bg_l, hard, loose=True))] = 0
+    return _lock_core_opaque(out, core)
+
+
+def _carve_convexity_valleys(mask: np.ndarray, min_depth: float | None = None) -> np.ndarray:
+    """兼容旧调用：无 core 时整图轻挖。"""
+    core = np.zeros_like(mask)
+    return _carve_tooth_valleys_outside_core(mask, core, min_depth=min_depth)
 
 
 def _luma_chroma(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -164,6 +375,51 @@ def _estimate_black_bg_luma(luma: np.ndarray) -> float:
     return float(min(max(bg, 0.0), 42.0))
 
 
+def _keep_largest_cc(mask: np.ndarray) -> np.ndarray:
+    bin_m = (mask > 0).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
+    if n <= 1:
+        return bin_m * 255
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return (labels == largest).astype(np.uint8) * 255
+
+
+def _drop_border_specks(mask: np.ndarray, max_area_ratio: float = 0.12) -> np.ndarray:
+    """
+    只丢掉「已分离且贴边」的小连通域（邻票残片）。
+    不做强开运算：否则会切断票面细部（毛发/文字）再被 largest-cc 丢掉。
+    """
+    bin_m = (mask > 0).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
+    if n <= 1:
+        return bin_m * 255
+    h, w = mask.shape[:2]
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    main_area = float(stats[largest, cv2.CC_STAT_AREA])
+    out = (labels == largest).astype(np.uint8)
+    for i in range(1, n):
+        if i == largest:
+            continue
+        area = float(stats[i, cv2.CC_STAT_AREA])
+        # 只丢很小的碎块；稍大的可能是主票被误切的部分，一并并回
+        if area >= max_area_ratio * main_area:
+            out[labels == i] = 1
+            continue
+        x, y, bw, bh = (
+            int(stats[i, cv2.CC_STAT_LEFT]),
+            int(stats[i, cv2.CC_STAT_TOP]),
+            int(stats[i, cv2.CC_STAT_WIDTH]),
+            int(stats[i, cv2.CC_STAT_HEIGHT]),
+        )
+        touches = x <= 2 or y <= 2 or x + bw >= w - 2 or y + bh >= h - 2
+        if touches and area < max_area_ratio * main_area:
+            continue  # drop neighbor scrap
+        if area < 0.02 * main_area:
+            continue
+        out[labels == i] = 1
+    return out.astype(np.uint8) * 255
+
+
 def _build_edge_mask(rgb: np.ndarray, mode: str) -> np.ndarray:
     """
     真实边缘 Mask（含齿孔凹凸）。
@@ -175,52 +431,96 @@ def _build_edge_mask(rgb: np.ndarray, mode: str) -> np.ndarray:
     if dark_scene:
         bg_l = _estimate_black_bg_luma(luma)
         hard = max(bg_l + 22.0, 48.0)
-        # 黑底：严阈值，灰桥接/齿间像素不要连成封闭谷
+        # 亮票纸种子
         raw = ((luma > hard) & (luma < 252) & (~skin)).astype(np.uint8) * 255
         raw = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
-        raw[luma <= hard] = 0
-        tooth = max(5, int(round(0.032 * min(luma.shape))))
-        return _fill_mask_holes(raw, border_guard=tooth)
+        raw = _keep_largest_cc(raw)
+        # 向暗色图稿扩展（猫毛/文字），但不吃进拍摄黑底
+        k = np.ones((3, 3), np.uint8)
+        grow = raw.copy()
+        allow = (
+            ((luma > hard) | ((luma > bg_l + 12.0) & (chroma >= 10.0)))
+            & (luma < 252)
+            & (~skin)
+            & (~_is_photo_black_bg(luma, chroma, bg_l, hard))
+        ).astype(np.uint8) * 255
+        for _ in range(16):
+            dil = cv2.dilate(grow, k)
+            nxt = np.where((dil > 0) & (allow > 0), 255, 0).astype(np.uint8)
+            if np.array_equal(nxt, grow):
+                break
+            grow = nxt
+        grow = _keep_largest_cc(grow)
+        grow = _drop_border_specks(grow)
+        tooth = max(4, int(round(0.028 * min(luma.shape))))
+        return _fill_mask_holes(grow, border_guard=max(2, tooth // 2))
 
     # 浅底：用图稿+纸边种子，仍避免强 CLOSE
     art = (chroma > 26) & (~skin)
     paper = (luma > 155) & (chroma < 55) & (~skin)
     grow = (art | paper).astype(np.uint8) * 255
     grow = cv2.morphologyEx(grow, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+    grow = _keep_largest_cc(grow)
+    grow = _drop_border_specks(grow)
     tooth = max(3, int(round(0.022 * min(luma.shape))))
-    edge = _fill_mask_holes(grow, border_guard=tooth)
+    edge = _fill_mask_holes(grow, border_guard=max(2, tooth // 2))
     if float(np.mean(edge > 0)) < 0.08:
         return np.full(luma.shape, 255, dtype=np.uint8)
     return edge
 
 
-def _despill_black_fringe(rgb: np.ndarray, alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _despill_black_fringe(
+    rgb: np.ndarray, alpha: np.ndarray, core: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """
     半透明齿缘去黑边，并清掉低透明度「雾边」。
-    低 alpha 米色雾会在棋盘格上显成一块矩形底板。
+    保护区（core）内严禁任何抠改。
     """
     a = alpha.astype(np.float32) / 255.0
     out = rgb.astype(np.float32)
-    # 弱半透明直接掐掉，避免包围盒外圈残雾
-    kill = a < 0.18
+    luma = 0.299 * out[:, :, 0] + 0.587 * out[:, :, 1] + 0.114 * out[:, :, 2]
+    mx = np.maximum(np.maximum(out[:, :, 0], out[:, :, 1]), out[:, :, 2])
+    mn = np.minimum(np.minimum(out[:, :, 0], out[:, :, 1]), out[:, :, 2])
+    chroma = mx - mn
     alpha = alpha.copy()
-    alpha[kill] = 0
+    protected = (core > 0) if core is not None and np.any(core) else np.zeros(alpha.shape, dtype=bool)
+
+    # 有色彩的图稿 / 够亮票纸：despill 不得动（避免咬齿孔内侧猫毛）
+    art = (chroma >= 12.0) | (luma >= 125.0)
+    safe = protected | art
+
+    # 弱半透明直接掐掉（保护区与图稿除外）
+    kill = (a < 0.28) & (~safe)
+    binary = (alpha > 0).astype(np.uint8) * 255
+    dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
+    # 外圈近黑残边（低彩）
+    rim_black = (
+        (a >= 0.28)
+        & (~safe)
+        & (dist_in <= 3.5)
+        & (luma < 68.0)
+        & (chroma < 18.0)
+    )
+    # 中灰抗锯齿边：低彩且不够亮
+    aa_tip = (~safe) & (dist_in <= 2.2) & (luma < 125.0) & (chroma < 14.0)
+    alpha[kill | rim_black | aa_tip] = 0
+    alpha = _lock_core_opaque(alpha, core)
     a = alpha.astype(np.float32) / 255.0
-    fringe = (a > 0.18) & (a < 0.92)
-    if np.any(fringe):
-        inv = np.maximum(a[fringe], 0.22)
-        for c in range(3):
-            ch = out[:, :, c]
-            ch[fringe] = np.clip(ch[fringe] / inv, 0, 255)
-            out[:, :, c] = ch
+    # 半透明灰边掐掉；有色彩图稿不碰
+    weak = (a > 0.0) & (a < 0.85) & (~safe) & (chroma < 14.0)
+    alpha[weak] = 0
+    alpha = _lock_core_opaque(alpha, core)
+    a = alpha.astype(np.float32) / 255.0
     out[a < 0.02] = 0
-    return out.astype(np.uint8), alpha
+    return out.astype(np.uint8), _lock_core_opaque(alpha, core)
 
 
-def _mask_to_alpha(rgb: np.ndarray, edge_mask: np.ndarray, mode: str) -> np.ndarray:
+def _mask_to_alpha(
+    rgb: np.ndarray, edge_mask: np.ndarray, mode: str
+) -> tuple[np.ndarray, np.ndarray]:
     """
     变换后：用矫正 RGB 重抠边缘，再在齿孔带挖凹陷。
-    黑底策略：近黑像素硬透明；齿孔谷按亮度软切；核心图稿不透明。
+    返回 (alpha, core)；core 内严禁抠透明。
     """
     luma, chroma, skin = _luma_chroma(rgb)
     dark_scene = _is_dark_scene(mode, luma)
@@ -231,61 +531,86 @@ def _mask_to_alpha(rgb: np.ndarray, edge_mask: np.ndarray, mode: str) -> np.ndar
     if dark_scene:
         bg_l = _estimate_black_bg_luma(luma)
         hard = max(bg_l + 22.0, 48.0)
-        full = max(hard + 38.0, 100.0)
 
         paper = ((luma > hard) & (luma < 252) & (~skin)).astype(np.uint8) * 255
         paper = cv2.bitwise_and(paper, guide)
         paper = cv2.morphologyEx(paper, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
-        edge = _fill_mask_holes(paper, border_guard=max(tooth, 7))
+        paper = _keep_largest_cc(paper)
+        # 从亮票纸扩展进暗色图稿；禁止低彩近黑（拍摄底）长进轮廓
+        allow = (
+            ((luma > hard) | ((luma > bg_l + 12.0) & (chroma >= 10.0)))
+            & (luma < 252)
+            & (~skin)
+            & (~_is_photo_black_bg(luma, chroma, bg_l, hard))
+        ).astype(np.uint8) * 255
+        allow = cv2.bitwise_and(allow, guide)
+        k3 = np.ones((3, 3), np.uint8)
+        grow = paper.copy()
+        for _ in range(20):
+            dil = cv2.dilate(grow, k3)
+            nxt = np.where((dil > 0) & (allow > 0), 255, 0).astype(np.uint8)
+            if np.array_equal(nxt, grow):
+                break
+            grow = nxt
+        grow = _keep_largest_cc(grow)
+        grow = _drop_border_specks(grow)
+        edge = _fill_mask_holes(grow, border_guard=3)
+        edge = _keep_largest_cc(edge)
 
-        k_tooth = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tooth * 2 + 1, tooth * 2 + 1))
-        core = cv2.erode(edge, k_tooth, iterations=1)
-        if float(np.mean(core > 0)) < 0.02:
-            core = cv2.erode(edge, np.ones((5, 5), np.uint8), iterations=1)
+        # 关键：按齿孔平均深度定内容保护区，区内永不抠
+        core, inset = _tooth_safe_core(edge)
 
-        paper_l = float(np.median(luma[core > 0])) if float(np.mean(core > 0)) > 0 else 175.0
-        # 齿谷：明显暗于票纸、接近黑底的像素必须透明
-        valley_thr = min(max(bg_l + 28.0, paper_l - 55.0), paper_l - 30.0)
-
-        soft = np.clip((luma - hard) / max(1.0, full - hard), 0.0, 1.0)
         alpha = np.zeros((h, w), dtype=np.uint8)
-        band = (edge > 0) & (core == 0)
-        alpha[core > 0] = 255
-        alpha[band] = (soft[band] * 255.0).astype(np.uint8)
-        alpha[band & (luma < valley_thr)] = 0
-        alpha[luma <= hard] = 0
-        alpha[edge == 0] = 0
+        alpha[edge > 0] = 255
+        alpha = _lock_core_opaque(alpha, core)
+        # 保护区外：清拍摄黑底（保留猫毛/票纸）
+        alpha = _scrub_black_band_outside_core(alpha, core, luma, chroma, bg_l, hard)
+        alpha = _lock_core_opaque(alpha, core)
+        # 凸包齿谷：只挖黑底，不挖图稿
+        alpha = _carve_tooth_valleys_outside_core(
+            alpha,
+            core,
+            min_depth=max(2.0, inset * 0.28),
+            luma=luma,
+            chroma=chroma,
+            bg_l=bg_l,
+            hard=hard,
+        )
+        alpha = _lock_core_opaque(alpha, core)
 
-        # 齿带开运算：切断细灰桥，露出齿谷
-        tip = max(2, tooth // 2)
-        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tip * 2 + 1, tip * 2 + 1))
-        bin_a = (alpha > 40).astype(np.uint8) * 255
-        opened = cv2.morphologyEx(bin_a, cv2.MORPH_OPEN, k_open, iterations=1)
-        alpha[band & (opened == 0)] = 0
-        alpha[core > 0] = 255
+        # 挖谷后禁止 fill_holes：否则会把齿谷黑底重新填实
+        alpha = _keep_largest_cc(alpha)
+        alpha = _drop_border_specks(alpha)
+        alpha = _drop_dark_outside_specks(alpha, luma, chroma, bg_l, hard)
+        alpha = _lock_core_opaque(alpha, core)
+        alpha = _scrub_black_band_outside_core(alpha, core, luma, chroma, bg_l, hard)
+        # 齿孔外黑边 + 抗锯齿灰边
+        alpha = _peel_outer_black_fringe(alpha, core, luma, chroma, bg_l, hard, max_depth=7.5, passes=8)
+        alpha = _lock_core_opaque(alpha, core)
+        alpha = _drop_dark_outside_specks(alpha, luma, chroma, bg_l, hard)
+        alpha = _lock_core_opaque(alpha, core)
 
-        carved = _carve_convexity_valleys((alpha > 40).astype(np.uint8) * 255, min_depth=max(3.0, tooth * 0.55))
-        alpha[carved == 0] = 0
-        alpha = _fill_mask_holes((alpha > 40).astype(np.uint8) * 255, border_guard=max(tooth + 2, 9))
-        # fill 后只恢复二值骨架，再按亮度重赋软边
-        core2 = cv2.erode(alpha, k_tooth, iterations=1)
-        band2 = (alpha > 0) & (core2 == 0)
-        alpha[core2 > 0] = 255
-        alpha[band2] = (soft[band2] * 255.0).astype(np.uint8)
-        alpha[band2 & (luma < valley_thr)] = 0
-        alpha[luma <= hard] = 0
-
-        # 最外缘 1.5px 按距离软化（仅已保留像素）
         binary = (alpha > 0).astype(np.uint8) * 255
         dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
-        rim = (alpha > 0) & (dist_in < 1.6)
-        alpha[rim] = np.clip(np.maximum(alpha[rim].astype(np.float32), dist_in[rim] * 160.0), 0, 255).astype(
-            np.uint8
+        content = _is_stamp_content(luma, chroma, bg_l, hard)
+        aa = _is_aa_gray_fringe(luma, chroma, hard)
+        # 只清非图稿的黑底/灰晕；齿孔内侧猫毛等 content 一律保留
+        dark_rim = (
+            (alpha > 0)
+            & (core == 0)
+            & (dist_in < 2.5)
+            & (~content)
+            & (
+                _is_photo_black_bg(luma, chroma, bg_l, hard, loose=True)
+                | aa
+            )
         )
-        alpha[luma <= hard] = 0
-        return alpha
+        alpha[dark_rim] = 0
+        return _lock_core_opaque(alpha, core), core
 
-    edge = _fill_mask_holes((edge_mask > 0).astype(np.uint8) * 255, border_guard=max(tooth, 5))
+    edge = _fill_mask_holes((edge_mask > 0).astype(np.uint8) * 255, border_guard=max(tooth // 2, 3))
+    edge = _keep_largest_cc(edge)
+    edge = _drop_border_specks(edge)
     band_px = max(2, int(round(0.02 * min(h, w))))
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_px * 2 + 1, band_px * 2 + 1))
     core = cv2.erode(edge, k, iterations=1)
@@ -299,15 +624,18 @@ def _mask_to_alpha(rgb: np.ndarray, edge_mask: np.ndarray, mode: str) -> np.ndar
     near_bg = (np.abs(luma - bg) < 16.0) & (chroma < 30)
     alpha[band & near_bg] = 0
     alpha[outside & near_bg] = 0
-    alpha[core > 0] = 255
+    alpha = _lock_core_opaque(alpha, core)
     alpha = _carve_convexity_valleys(alpha, min_depth=max(3.0, tooth * 0.65))
-    alpha[core > 0] = 255
+    alpha = _lock_core_opaque(alpha, core)
+    alpha = _keep_largest_cc(alpha)
+    alpha = _drop_border_specks(alpha)
+    alpha = _lock_core_opaque(alpha, core)
 
     binary = (alpha > 0).astype(np.uint8) * 255
     dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
-    soft = (alpha > 0) & (dist_in < 1.25) & (cv2.erode(binary, np.ones((3, 3), np.uint8)) == 0)
+    soft = (alpha > 0) & (core == 0) & (dist_in < 1.25) & (cv2.erode(binary, np.ones((3, 3), np.uint8)) == 0)
     alpha[soft] = np.clip(dist_in[soft] * 170.0, 35, 255).astype(np.uint8)
-    return alpha
+    return _lock_core_opaque(alpha, core), core
 
 
 def _trim_by_alpha(rgb: np.ndarray, alpha: np.ndarray, pad_ratio: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
@@ -751,8 +1079,9 @@ def refine_stamp_pair(
     def _finalize_flat(src_rgb: np.ndarray, src_mode: str, ang: float):
         edge = _build_edge_mask(src_rgb, src_mode)
         amode = "dark" if ("dark" in src_mode or _is_dark_scene(src_mode, _luma_chroma(src_rgb)[0])) else src_mode
-        alpha = _mask_to_alpha(src_rgb, edge, amode)
-        out, alpha = _despill_black_fringe(src_rgb, alpha)
+        alpha, core = _mask_to_alpha(src_rgb, edge, amode)
+        out, alpha = _despill_black_fringe(src_rgb, alpha, core)
+        alpha = _lock_core_opaque(alpha, core)
         out, alpha = _trim_by_alpha(out, alpha)
         return out, alpha, float(ang), amode if "dark" in amode else src_mode, []
 
@@ -782,7 +1111,8 @@ def refine_stamp_pair(
         return out, alpha, 0.0, amode, []
 
     edge = _build_edge_mask(work, mode)
-    expand = 0.04 if "light" in mode else 0.032
+    # 微扩即可；过大易把邻票一角卷进透视矩形
+    expand = 0.018 if "light" in mode else 0.012
 
     if abs(ang) < 0.35:
         hough = _hough_fine_angle(work)
@@ -807,8 +1137,9 @@ def refine_stamp_pair(
 
     # 约定拍摄黑底：强制走 dark 抠图，避免 mode 误判成 light
     alpha_mode = "dark" if ("dark" in mode or _is_dark_scene(mode, _luma_chroma(crop)[0])) else mode
-    alpha = _mask_to_alpha(crop, edge_w, alpha_mode)
-    crop, alpha = _despill_black_fringe(crop, alpha)
+    alpha, core = _mask_to_alpha(crop, edge_w, alpha_mode)
+    crop, alpha = _despill_black_fringe(crop, alpha, core)
+    alpha = _lock_core_opaque(alpha, core)
     crop, alpha = _trim_by_alpha(crop, alpha)
     return crop, alpha, float(ang), alpha_mode if "dark" in alpha_mode else mode, corners
 
@@ -818,7 +1149,8 @@ def crop_region(
 ) -> dict[str, Any]:
     h, w = rgb.shape[:2]
     bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
-    pad = 0.05 * max(bw, bh)
+    # 多枚连拍时 pad 过大 = 邻票残片；只留齿孔余量
+    pad = 0.018 * max(bw, bh)
     xa = max(0, int(np.floor(x1 - pad)))
     ya = max(0, int(np.floor(y1 - pad)))
     xb = min(w, int(np.ceil(x2 + pad)))
@@ -838,8 +1170,9 @@ def crop_region(
         ang = float(angle_hint or 0.0)
         mode = "dark-fallback" if _is_dark_scene("dark", _luma_chroma(crop)[0]) else "fallback-box"
         edge = _build_edge_mask(crop, mode)
-        alpha = _mask_to_alpha(crop, edge, mode)
-        crop, alpha = _despill_black_fringe(crop, alpha)
+        alpha, core = _mask_to_alpha(crop, edge, mode)
+        crop, alpha = _despill_black_fringe(crop, alpha, core)
+        alpha = _lock_core_opaque(alpha, core)
         crop, alpha = _trim_by_alpha(crop, alpha)
         corners = []
 
