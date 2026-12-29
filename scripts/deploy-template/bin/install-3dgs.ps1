@@ -73,6 +73,7 @@ function Set-OrInsertYamlLine {
     [string]$InsertAfterPattern = $null
   )
   $content = $Text.Value
+  # 替换时用 NewLine 整行覆盖（含正确缩进），可修好顶格写坏的 key
   if ($content -match "(?m)^([ \t]*)$KeyPattern\s*:") {
     $Text.Value = [regex]::Replace($content, "(?m)^[ \t]*$KeyPattern\s*:.*$", $NewLine, 1)
     return
@@ -95,6 +96,21 @@ function Set-OrInsertYamlLine {
   } else {
     $Text.Value = $content.TrimEnd() + "`r`n`r`nalbum:`r`n$NewLine`r`n"
   }
+}
+
+# 把 album 下常见顶格路径键拉回两空格缩进，避免 Spring YAML 启动失败
+function Repair-AlbumYamlIndent {
+  param([ref]$Text)
+  $keys = @(
+    "ffprobePath", "ffmpegPath", "splatPath",
+    "uploadPath", "thumbPath", "proxyPath", "localRoot"
+  )
+  $t = $Text.Value
+  foreach ($k in $keys) {
+    # 仅修「行首无缩进」的坏行；已缩进的不动
+    $t = [regex]::Replace($t, "(?m)^($k\s*:.*)$", "  `$1")
+  }
+  $Text.Value = $t
 }
 
 function Ensure-SplatConfig {
@@ -124,6 +140,7 @@ function Ensure-SplatConfig {
   }
 
   $t = $raw
+  Repair-AlbumYamlIndent ([ref]$t)
   Set-OrInsertYamlLine ([ref]$t) "splatPath" "  splatPath: $($p.splat)" "album"
   Set-OrInsertYamlLine ([ref]$t) "ffmpegPath" "  ffmpegPath: $($p.ffmpeg)" "album"
   Set-OrInsertYamlLine ([ref]$t) "ffprobePath" "  ffprobePath: $($p.ffprobe)" "album"
@@ -159,6 +176,10 @@ function Ensure-SplatConfig {
       $t = [regex]::Replace($t, "(?m)^([ \t]*)enabled\s*:.*$", '${1}enabled: true', 1)
     }
     Set-OrInsertYamlLine ([ref]$t) "pipelineScript" "    pipelineScript: $($p.pipeline)" "splat"
+    $streetSibling = ($PipelineScript -replace 'run_pipeline\.ps1$', 'run_pipeline_street.ps1') -replace '\\', '/'
+    if (Test-Path -LiteralPath ($streetSibling -replace '/', '\')) {
+      Set-OrInsertYamlLine ([ref]$t) "streetPipelineScript" "    streetPipelineScript: $streetSibling" "splat"
+    }
     Set-OrInsertYamlLine ([ref]$t) "colmapPath" "    colmapPath: $($p.colmap)" "splat"
     Set-OrInsertYamlLine ([ref]$t) "brushPath" "    brushPath: $($p.brush)" "splat"
     if ($t -notmatch "(?m)^[ \t]*autoAdapt\s*:") {

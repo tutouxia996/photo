@@ -205,19 +205,29 @@ function Get-AdaptProfile {
   }
 
   # 抽帧对齐 OoOSplat：按目标 FPS，不再用「总张数」硬砍（难片会丢中间重叠）
+  # 质量优先：低显存用「够用的点数 + 更多步数 + 高分辨率」，禁止一上来糊档；
+  # Brush 爆显存时只缓降点数、尽量保住分辨率与步数（见后方 quality-first retry）
   switch ($tier) {
     "gpu4" {
       $p = @{
-        tier = $tier; targetFrames = 50; frameMaxSide = 720; maxResolution = 720
-        maxSplats = 300000; totalSteps = 7000
-        targetFps = 6.0; bridgeFps = 9.0; colmapMaxSide = 1200; colmapMaxFeats = 4096
+        tier = $tier; targetFrames = 90; frameMaxSide = 1080; maxResolution = 1080
+        # 4GB WebGPU 直接上 100 万点常直接 OOM→应急点云（看起来像没生成）
+        # 用 60 万点 + 更长训练，观感接近 8G；内存不够再缓降点数
+        maxSplats = 600000; totalSteps = 28000
+        targetFps = 8.0; bridgeFps = 12.0; colmapMaxSide = 1600; colmapMaxFeats = 8192
+        brushRetryBoost = 8
+        brushMaxFramesCap = 96
+        qualityFirstBrush = $true
       }
     }
     "gpu6" {
       $p = @{
-        tier = $tier; targetFrames = 70; frameMaxSide = 960; maxResolution = 960
-        maxSplats = 600000; totalSteps = 10000
-        targetFps = 6.0; bridgeFps = 9.0; colmapMaxSide = 1200; colmapMaxFeats = 4096
+        tier = $tier; targetFrames = 90; frameMaxSide = 1080; maxResolution = 1080
+        maxSplats = 800000; totalSteps = 22000
+        targetFps = 8.0; bridgeFps = 12.0; colmapMaxSide = 1600; colmapMaxFeats = 8192
+        brushRetryBoost = 5
+        brushMaxFramesCap = 120
+        qualityFirstBrush = $true
       }
     }
     "gpu8" {
@@ -225,6 +235,7 @@ function Get-AdaptProfile {
         tier = $tier; targetFrames = 90; frameMaxSide = 1080; maxResolution = 1080
         maxSplats = 1000000; totalSteps = 15000
         targetFps = 8.0; bridgeFps = 12.0; colmapMaxSide = 1600; colmapMaxFeats = 8192
+        brushRetryBoost = 1
       }
     }
     "gpu12" {
@@ -243,12 +254,15 @@ function Get-AdaptProfile {
     }
     default {
       $p = @{
-        tier = "cpu"; targetFrames = 40; frameMaxSide = 640; maxResolution = 640
-        maxSplats = 200000; totalSteps = 5000
-        targetFps = 6.0; bridgeFps = 8.0; colmapMaxSide = 1200; colmapMaxFeats = 4096
+        tier = "cpu"; targetFrames = 90; frameMaxSide = 1080; maxResolution = 1080
+        maxSplats = 1000000; totalSteps = 15000
+        targetFps = 8.0; bridgeFps = 12.0; colmapMaxSide = 1600; colmapMaxFeats = 8192
+        brushRetryBoost = 3
       }
     }
   }
+
+  if (-not $p.ContainsKey("brushRetryBoost")) { $p.brushRetryBoost = 1 }
 
   # COLMAP：仅当二进制带 CUDA 且有 NVIDIA 时用 GPU
   $useGpu = $false
@@ -782,6 +796,22 @@ function Select-BestSparseModel {
     if ($n -gt $bestN) { $bestN = $n; $bestPath = $_.FullName }
   }
   return @{ path = $bestPath; registered = [Math]::Max(0, $bestN) }
+}
+
+# -LiteralPath 不能带 *；通配必须用 Get-ChildItem 再逐个 Copy
+function Copy-JpgFiles {
+  param(
+    [Parameter(Mandatory = $true)][string]$FromDir,
+    [Parameter(Mandatory = $true)][string]$ToDir
+  )
+  if (-not (Test-Path -LiteralPath $FromDir)) { return 0 }
+  New-Item -ItemType Directory -Force -Path $ToDir | Out-Null
+  $n = 0
+  Get-ChildItem -LiteralPath $FromDir -Filter "*.jpg" -File -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $ToDir $_.Name) -Force
+    $n++
+  }
+  return $n
 }
 
 function Get-ImageSize {
@@ -1398,8 +1428,17 @@ if ($needWindow) {
     if ($wn -gt $winBestReg -and $wp.path) {
       $winBestReg = $wn
       $keepSparse = Join-Path $winWork "best_sparse"
+      $keepImages = Join-Path $winWork "best_images"
       if (Test-Path -LiteralPath $keepSparse) { Remove-Item -LiteralPath $keepSparse -Recurse -Force }
+      if (Test-Path -LiteralPath $keepImages) { Remove-Item -LiteralPath $keepImages -Recurse -Force }
       Copy-Item -LiteralPath $wp.path -Destination $keepSparse -Recurse -Force
+      # 必须先拷到 best_images：成功后会清空 imagesDir，不能再从原路径 Copy
+      $kept = Copy-JpgFiles -FromDir $wImg -ToDir $keepImages
+      if ($kept -lt 1) {
+        Write-Host "[WARN] window best_images copy got 0 from $wImg"
+      } else {
+        Write-Host "[STEP] window keep_images=$kept -> $keepImages"
+      }
       $winBestSparse = $keepSparse
       $winBestFiles = @($slice)
     }
@@ -1409,18 +1448,28 @@ if ($needWindow) {
 
   if ($winBestReg -ge $minRegHard -and $winBestSparse) {
     Write-Step "[STEP] window_salvage ok registered=$winBestReg" -Progress 52
+    $keepImages = Join-Path $winWork "best_images"
+    $keepCount = @(Get-ChildItem -LiteralPath $keepImages -Filter "*.jpg" -File -ErrorAction SilentlyContinue).Count
+    if ($keepCount -lt 1) {
+      Fail "分段抢救成功但 best_images 为空（$keepImages）。请更新 run_pipeline.ps1 后重试。"
+    }
     Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-    foreach ($f in $winBestFiles) {
-      Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $imagesDir $f.Name) -Force
+    $restored = Copy-JpgFiles -FromDir $keepImages -ToDir $imagesDir
+    $copiedBack = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File -ErrorAction SilentlyContinue)
+    if ($copiedBack.Count -lt 1 -or $restored -lt 1) {
+      Fail "分段抢救后 images 目录为空（源=$keepImages keepCount=$keepCount restored=$restored）"
     }
     if (Test-Path -LiteralPath $sparseDir) { Remove-Item -LiteralPath $sparseDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $sparseDir | Out-Null
     $model0 = Join-Path $sparseDir "0"
     Copy-Item -LiteralPath $winBestSparse -Destination $model0 -Recurse -Force
     $bestReg = $winBestReg
-    $copied = @(Get-ChildItem -LiteralPath $imagesDir -Filter "*.jpg" -File | Sort-Object Name)
+    $copied = @($copiedBack | Sort-Object Name)
     $minReg = $minRegHard
     $partialSalvage = $true
+    # 分段抢救已得到真实视觉位姿：必须清掉早期 ForcePoseFallback，否则后面会用假轨迹覆盖
+    $script:ForcePoseFallback = $false
+    Write-Host "[STEP] window_salvage restored images=$($copied.Count) from best_images (keep visual COLMAP, skip synthetic prior)"
   } else {
     Remove-Item -LiteralPath $winWork -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "[WARN] window salvage best=$winBestReg (<$minRegHard), try IMU pose prior only if no usable model"
@@ -1430,27 +1479,31 @@ if ($needWindow) {
   Remove-Item -LiteralPath $winWork -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 有 ≥8 张视觉位姿则继续 Brush（OoOSplat 风格，可能发糊）；IMU 仅作最后退路
-if (
+# 是否已有可用的视觉 SfM 模型（分段抢救成功也算）
+$haveVisualModel = (
   -not [string]::IsNullOrWhiteSpace($model0) -and
   (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin")) -and
   ($bestReg -ge $minRegHard)
-) {
+)
+if ($haveVisualModel) {
+  $script:ForcePoseFallback = $false
+}
+
+# 有 ≥硬门槛视觉位姿则继续 Brush；IMU/假轨迹仅作「完全没有视觉模型」时的退路
+if ($haveVisualModel) {
   $minReg = $minRegHard
   if ($bestReg -lt [Math]::Max($minRegHard, [int][Math]::Ceiling($copied.Count * 0.50))) {
     $lowRegContinue = $true
     $partialSalvage = $true
     Write-Host "[WARN] low registration $bestReg/$($copied.Count) (<50%), continue Brush like OoOSplat"
+  } else {
+    Write-Host "[STEP] visual COLMAP ok registered=$bestReg/$($copied.Count) — will NOT overwrite with forced prior"
   }
 }
 
-# 视觉 SfM 仍不够 / 特征失败：强制轨迹先验（有 IMU 用陀螺仪，否则匀速前向）——绝不因位姿失败而退出
-$needForcedPrior = (
-  $script:ForcePoseFallback -or
-  [string]::IsNullOrWhiteSpace($model0) -or
-  -not (Test-Path -LiteralPath (Join-Path $model0 "cameras.bin")) -or
-  ($bestReg -lt $minRegHard)
-)
+# 仅当确实没有可用视觉模型时，才强制轨迹先验（有 IMU 用陀螺仪，否则匀速前向）
+# 注意：不可再用 ForcePoseFallback 单独触发，否则会盖掉 window_salvage 的真位姿
+$needForcedPrior = (-not $haveVisualModel)
 if ($needForcedPrior -and -not $isPano) {
   Write-Step "[STEP] forced_pose_prior" -Progress 53
   Write-Status -Status "running" -Step "forced_pose_prior" -Message "视觉位姿不足，强制生成轨迹先验以保证出 3D…" -Progress 53 -Extra @{
@@ -2056,6 +2109,17 @@ if ($script:ImuPosePrior) { $tryMaxFrames = 96 }
 elseif ($copied.Count -gt 1600) { $tryMaxFrames = 1200; $trySub = [Math]::Max($trySub, 2) }
 elseif ($copied.Count -gt 900) { $tryMaxFrames = 900 }
 
+# 低显存：限制同时进 Brush 的视角数，用显存换「分辨率+训练步数」
+$qfBrush = $false
+if ($profile.ContainsKey("qualityFirstBrush")) { $qfBrush = [bool]$profile.qualityFirstBrush }
+if ($qfBrush -and $profile.ContainsKey("brushMaxFramesCap")) {
+  $cap = [int]$profile.brushMaxFramesCap
+  if ($cap -gt 0) {
+    if ($tryMaxFrames -le 0 -or $tryMaxFrames -gt $cap) { $tryMaxFrames = $cap }
+    Write-Host "[STEP] quality-first max-frames cap=$tryMaxFrames (keep res/steps, fit 4GB VRAM)"
+  }
+}
+
 $ply = $null
 $brushCode = -1
 $hasCamBin = (Test-Path -LiteralPath (Join-Path $sparse0 "cameras.bin"))
@@ -2066,19 +2130,40 @@ if ($script:EmergencyPlyOnly -or -not $hasCamBin) {
   $ply = Export-EmergencyGaussianPly -OutPath (Join-Path $exportDir $exportName) -SparseModel $sparse0 -ImagesDir $imagesDir
   $script:EmergencyPly = $true
 } else {
+$boost = 1
+if ($profile.ContainsKey("brushRetryBoost")) { $boost = [int]$profile.brushRetryBoost }
+if ($boost -lt 1) { $boost = 1 }
+Write-Host "[STEP] brush quality-first=$qfBrush tier=$($profile.tier) splats=$trySplats steps=$trySteps res=$tryRes framesCap=$tryMaxFrames retryBoost=$boost"
+Write-Status -Status "running" -Step "brush_train" -Message ("质量优先训练中（{0}，{1} 点 / {2} 步 / {3}px，可能较慢）" -f $profile.tier, $trySplats, $trySteps, $tryRes) -Progress 65
 $brushCode = Invoke-BrushOnce -Splats $trySplats -Steps $trySteps -Res $tryRes -Subsample $trySub -MaxFrames $tryMaxFrames
 $ply = Find-BrushPly
-$retriesLeft = [Math]::Max(0, $BrushRetry)
+$retriesLeft = [Math]::Max([Math]::Max(0, $BrushRetry), $boost)
 if ($script:ImuPosePrior) { $retriesLeft = [Math]::Max($retriesLeft, 2) }
+$retryRound = 0
 while (($null -eq $ply) -and $retriesLeft -gt 0) {
   $retriesLeft--
-  $trySplats = [Math]::Max(30000, [int][Math]::Round($trySplats * 0.5))
-  $trySteps = [Math]::Max(2000, [int][Math]::Round($trySteps * 0.65))
-  $tryRes = [Math]::Max(400, [int][Math]::Round($tryRes * 0.8))
-  $trySub = [Math]::Max($trySub, 2)
-  if ($script:ImuPosePrior) { $tryMaxFrames = [Math]::Max(24, [int][Math]::Round($tryMaxFrames * 0.75)) }
-  Write-Step "[STEP] brush retry reduced splats=$trySplats steps=$trySteps res=$tryRes sub=$trySub maxFrames=$tryMaxFrames" -Progress 70
-  Write-Status -Status "running" -Step "brush_retry" -Message "Brush 失败，降点重试（splats=$trySplats, res=$tryRes）…" -Progress 70 -Extra @{
+  $retryRound++
+  if ($qfBrush) {
+    # 保质量重试：优先减点数；步数略增补偿；分辨率尽量不动；很晚才降分辨率
+    $trySplats = [Math]::Max(120000, [int][Math]::Round($trySplats * 0.78))
+    $trySteps = [Math]::Min(40000, [int][Math]::Round($trySteps * 1.08))
+    if ($retryRound -ge 5) {
+      $tryRes = [Math]::Max(720, [int][Math]::Round($tryRes * 0.92))
+    }
+    if ($retryRound -ge 7) {
+      $tryRes = [Math]::Max(640, [int][Math]::Round($tryRes * 0.9))
+      if ($tryMaxFrames -gt 0) { $tryMaxFrames = [Math]::Max(48, [int][Math]::Round($tryMaxFrames * 0.85)) }
+    }
+    # 不提高 subsample：抽稀视角会明显糊
+  } else {
+    $trySplats = [Math]::Max(30000, [int][Math]::Round($trySplats * 0.5))
+    $trySteps = [Math]::Max(2000, [int][Math]::Round($trySteps * 0.65))
+    $tryRes = [Math]::Max(400, [int][Math]::Round($tryRes * 0.8))
+    $trySub = [Math]::Max($trySub, 2)
+    if ($script:ImuPosePrior) { $tryMaxFrames = [Math]::Max(24, [int][Math]::Round($tryMaxFrames * 0.75)) }
+  }
+  Write-Step "[STEP] brush retry#$retryRound splats=$trySplats steps=$trySteps res=$tryRes sub=$trySub maxFrames=$tryMaxFrames qf=$qfBrush" -Progress 70
+  Write-Status -Status "running" -Step "brush_retry" -Message ("Brush 显存不足，保质量降点重试 #{0}（{1} 点 / {2} 步 / {3}px）…" -f $retryRound, $trySplats, $trySteps, $tryRes) -Progress 70 -Extra @{
     maxSplats = $trySplats
     quality   = $q
   }
@@ -2088,8 +2173,22 @@ while (($null -eq $ply) -and $retriesLeft -gt 0) {
 } # end else (has cameras.bin)
 
 if ($null -eq $ply) {
+  # 有合法 COLMAP 时，应急点云观感极差；低显存档再做一轮「保底可训」参数，避免直接糊成应急点
+  if ($qfBrush -and $hasCamBin -and -not $script:EmergencyPlyOnly) {
+    $lastSplats = 180000
+    $lastSteps = 20000
+    $lastRes = 720
+    $lastFrames = 64
+    Write-Host "[STEP] brush last-chance quality floor splats=$lastSplats steps=$lastSteps res=$lastRes frames=$lastFrames"
+    Write-Status -Status "running" -Step "brush_retry" -Message "最后一轮保质量训练（18 万点 / 2 万步 / 720px）…" -Progress 78
+    $brushCode = Invoke-BrushOnce -Splats $lastSplats -Steps $lastSteps -Res $lastRes -Subsample 1 -MaxFrames $lastFrames
+    $ply = Find-BrushPly
+  }
+}
+
+if ($null -eq $ply) {
   Write-Host "[WARN] Brush failed exit=$brushCode — exporting emergency PLY (must produce 3D)"
-  Write-Status -Status "running" -Step "emergency_ply" -Message "Brush 未收敛，正在导出应急点云以保证有 3D…" -Progress 88
+  Write-Status -Status "running" -Step "emergency_ply" -Message "Brush 仍失败，只能导出应急点云（观感会很差；请关其它占显存程序后用「精细」重试）…" -Progress 88
   $emerge = Join-Path $exportDir $exportName
   New-Item -ItemType Directory -Force -Path $exportDir | Out-Null
   try {

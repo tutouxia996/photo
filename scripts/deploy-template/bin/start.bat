@@ -1,10 +1,10 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 
 REM ============================================================
-REM  Edit FFMPEG_DIR if needed. Pure ASCII only (GBK-safe on CN Windows).
+REM  Optional: set FFMPEG_DIR. Otherwise auto-detect E:/D:/C:.
 REM ============================================================
-set "FFMPEG_DIR=E:\ffmpeg\bin"
+set "FFMPEG_DIR="
 set "JAVA_HEAP=-Xms1g -Xmx2g -XX:+UseG1GC"
 REM ============================================================
 
@@ -49,14 +49,31 @@ if not errorlevel 1 (
 
 if not exist "%BIN_DIR%\resources" mkdir "%BIN_DIR%\resources"
 
-if exist "%FFMPEG_DIR%\ffmpeg.exe" (
+if not defined FFMPEG_DIR if exist "E:\ffmpeg\bin\ffmpeg.exe" set "FFMPEG_DIR=E:\ffmpeg\bin"
+if not defined FFMPEG_DIR if exist "D:\ffmpeg\bin\ffmpeg.exe" set "FFMPEG_DIR=D:\ffmpeg\bin"
+if not defined FFMPEG_DIR if exist "C:\ffmpeg\bin\ffmpeg.exe" set "FFMPEG_DIR=C:\ffmpeg\bin"
+
+if defined FFMPEG_DIR if exist "%FFMPEG_DIR%\ffmpeg.exe" (
   set "PATH=%FFMPEG_DIR%;%PATH%"
-  set "ALBUM_FFMPEG=%FFMPEG_DIR%\ffmpeg.exe"
-  set "ALBUM_FFPROBE=%FFMPEG_DIR%\ffprobe.exe"
   echo FFmpeg: %FFMPEG_DIR%
 ) else (
-  echo [WARN] FFmpeg not found at %FFMPEG_DIR%\ffmpeg.exe
+  echo [WARN] FFmpeg not found ^(tried E:/D:/C:/ffmpeg/bin^)
 )
+
+REM Fix YAML stale paths (E:/相册网站-部署包/...)
+if exist "%BIN_DIR%\bin\fix-local-paths.ps1" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\bin\fix-local-paths.ps1" -DeployRoot "%BIN_DIR%"
+)
+
+REM Build pipeline path from deploy root (no ASCII env file; Chinese path OK via delayed expansion)
+set "PIPELINE_WIN=%BIN_DIR%\splat-worker\run_pipeline.ps1"
+set "STREET_WIN=%BIN_DIR%\splat-worker\run_pipeline_street.ps1"
+if not exist "%PIPELINE_WIN%" (
+  echo [ERROR] Missing pipeline: %PIPELINE_WIN%
+  goto fail
+)
+set "PIPELINE_SCRIPT=%PIPELINE_WIN:\=/%"
+set "STREET_SCRIPT=%STREET_WIN:\=/%"
 
 set "EXTRA_CONFIG="
 if exist "%BIN_DIR%\resources\application-local.yml" (
@@ -65,6 +82,13 @@ if exist "%BIN_DIR%\resources\application-local.yml" (
 ) else (
   echo [WARN] No resources\application-local.yml
 )
+
+REM CLI overrides beat JAR classpath application-local.yml (highest priority)
+set "SPLAT_OVERRIDES=--album.splat.pipeline-script=!PIPELINE_SCRIPT!"
+if exist "%STREET_WIN%" (
+  set "SPLAT_OVERRIDES=!SPLAT_OVERRIDES! --album.splat.street-pipeline-script=!STREET_SCRIPT!"
+)
+echo Pipeline: !PIPELINE_SCRIPT!
 
 echo.
 echo Starting server...
@@ -80,7 +104,7 @@ if errorlevel 1 (
   goto fail
 )
 
-"%JAVA_CMD%" -server %JAVA_HEAP% -Dloader.path=. -jar sq-admin-server.jar --spring.profiles.active=mysql-deploy,local %EXTRA_CONFIG%
+"%JAVA_CMD%" -server %JAVA_HEAP% -Dloader.path=. -jar sq-admin-server.jar --spring.profiles.active=mysql-deploy,local %EXTRA_CONFIG% %SPLAT_OVERRIDES%
 set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" (
   echo.

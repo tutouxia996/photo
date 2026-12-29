@@ -16,13 +16,18 @@ album:
   splatPath: E:/uploadPath/album/cache/splat
   localRoot: E:/uploadPath/album
   # 本机 3D 高斯：推荐先运行 bin\install-3dgs.bat（默认装到 E:，并改写下列路径）
+  # 注意：下列键必须缩进在 album: 下（两个空格），顶格会导致 Spring 启动失败
   ffmpegPath: E:/ffmpeg/bin/ffmpeg.exe
   ffprobePath: E:/ffmpeg/bin/ffprobe.exe
   splat:
     enabled: true
     concurrency: 1
-    # pipelineScript 由 install-3dgs.bat 写成部署包内绝对路径
-    pipelineScript: E:/相册网站-部署包/splat-worker/run_pipeline.ps1
+    # 占位路径；start.bat / install-3dgs.bat 会改成当前部署包绝对路径
+    pipelineScript: ./splat-worker/run_pipeline.ps1
+    streetPipelineScript: ./splat-worker/run_pipeline_street.ps1
+    vggtRoot: E:/tools/vggt-long-plus-plus
+    vggtPython: ""
+    vggtConfig: ""
     colmapPath: E:/tools/COLMAP/bin/colmap.exe
     brushPath: E:/tools/brush/brush_app.exe
     autoAdapt: true
@@ -33,6 +38,7 @@ album:
     totalSteps: 0
     maxResolution: 0
     timeoutHours: 24
+    streetMinVramMb: 6144
   map:
     type: amap
     # Web 服务 Key：地点搜索、逆地理等后端调用
