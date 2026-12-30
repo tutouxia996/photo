@@ -64,6 +64,7 @@
             ? '全部封面朝外正面展示，自适应精装网格架'
             : '全部垂直立放书脊，空间利用率高'
         }}
+        · 点击书籍阅读 · 长按拖拽排序
         <template v-if="userBooks.length">
           · 已导入 {{ userBooks.length }} 本本地书
         </template>
@@ -72,7 +73,7 @@
 
     <div v-if="!books.length" class="shelf-empty">
       <p>书架还是空的</p>
-      <p class="shelf-empty-hint">点击右上角「导入本地图书」添加 epub / pdf / txt</p>
+      <p class="shelf-empty-hint">点击右上角「导入本地图书」添加 epub / pdf / txt，再点击书籍即可阅读</p>
     </div>
 
     <!-- 纯净竖立：立体书块；悬停出图标，点击图标再选摆放样式 -->
@@ -202,6 +203,7 @@
             :class="{ pulled: activeId === book.id }"
             :style="coverCssVars(book)"
             @mouseenter="activateBook(book.id)"
+            @click="openReader(book)"
           >
             <div class="cover-rig">
               <div class="face cover-front">
@@ -219,6 +221,8 @@
         </div>
       </div>
     </div>
+
+    <BookReader :open="!!readingBook" :book="readingBook" @close="closeReader" />
   </div>
 </template>
 
@@ -235,9 +239,13 @@ import {
 import {
   clearAllLocalBooks,
   findLocalByTitleExt,
+  hasLocalFile,
+  isReadableExt,
   listLocalBooks,
-  putLocalBook
+  putLocalBook,
+  putLocalFile
 } from './localStore'
+import BookReader from './BookReader.vue'
 
 const coverModules = import.meta.glob('@/assets/bookshelf/covers/*.png', {
   eager: true,
@@ -283,11 +291,13 @@ const dragSlotW = ref(40)
 const importing = ref(false)
 const importProgress = ref('')
 const fileInputRef = ref(null)
+const readingBook = ref(null)
 const stanceMap = ref(loadStanceMap())
 let leaveTimer = 0
 let longPressTimer = 0
 let pressStart = null
 let lastPointer = { x: 0, y: 0 }
+let pressMoved = false
 
 const books = computed(() => userBooks.value)
 const LONG_PRESS_MS = 420
@@ -406,12 +416,38 @@ function dropIndexFromPointer(clientX) {
   return userBooks.value.length - 1
 }
 
+async function openReader(book) {
+  if (!book) return
+  if (menuId.value) {
+    menuId.value = null
+    return
+  }
+  const ext = String(book.extension || '').toLowerCase()
+  const imageExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif'])
+  if (!isReadableExt(ext) && !imageExts.has(ext)) {
+    ElMessage.warning(`暂不支持阅读 .${ext || '?'}，请导入 PDF / EPUB / MOBI / TXT`)
+    return
+  }
+  const hasFile = await hasLocalFile(book.id)
+  if (!hasFile) {
+    ElMessage.warning('旧导入未保存原文，请重新导入后再阅读')
+    return
+  }
+  readingBook.value = book
+  menuId.value = null
+}
+
+function closeReader() {
+  readingBook.value = null
+}
+
 function onBookPointerDown(e, book, idx) {
   if (e.button !== 0) return
   if (e.target.closest?.('.stance-pin, .stance-pop')) return
   cancelLongPress()
+  pressMoved = false
   lastPointer = { x: e.clientX, y: e.clientY }
-  pressStart = { x: e.clientX, y: e.clientY, id: book.id, idx }
+  pressStart = { x: e.clientX, y: e.clientY, id: book.id, idx, book }
   longPressTimer = window.setTimeout(() => {
     longPressTimer = 0
     if (!pressStart || pressStart.id !== book.id) return
@@ -438,7 +474,10 @@ function onPressMove(e) {
   if (!dragId.value) {
     const dx = e.clientX - pressStart.x
     const dy = e.clientY - pressStart.y
-    if (dx * dx + dy * dy > 64) cancelLongPress()
+    if (dx * dx + dy * dy > 64) {
+      pressMoved = true
+      cancelLongPress()
+    }
     return
   }
   e.preventDefault()
@@ -454,24 +493,37 @@ async function onPressUp() {
   const fromId = dragId.value
   const toIdx = dragOverIdx.value
   const fromIdx = fromId ? userBooks.value.findIndex((b) => b.id === fromId) : -1
+  const clickBook = !wasDragging && !pressMoved && pressStart?.book ? pressStart.book : null
+  const menuWasOpen = menuId.value === clickBook?.id
   dragId.value = null
   dragOverIdx.value = -1
   dragDelta.value = { x: 0, y: 0 }
   cancelLongPress()
-  if (!wasDragging || fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return
-  const list = [...userBooks.value]
-  const [item] = list.splice(fromIdx, 1)
-  list.splice(toIdx, 0, item)
-  list.forEach((b, i) => {
-    b.sortIndex = i
-  })
-  userBooks.value = list
-  try {
-    await Promise.all(list.map((b) => putLocalBook({ ...b })))
-  } catch (err) {
-    console.warn('persist order failed', err)
+  if (wasDragging) {
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return
+    const list = [...userBooks.value]
+    const [item] = list.splice(fromIdx, 1)
+    list.splice(toIdx, 0, item)
+    list.forEach((b, i) => {
+      b.sortIndex = i
+    })
+    userBooks.value = list
+    try {
+      await Promise.all(list.map((b) => putLocalBook({ ...b })))
+    } catch (err) {
+      console.warn('persist order failed', err)
+    }
+    await resolveUnstableLeans()
+    return
   }
-  await resolveUnstableLeans()
+  // 短按打开阅读（菜单打开时先关掉菜单）
+  if (clickBook) {
+    if (menuWasOpen) {
+      menuId.value = null
+      return
+    }
+    await openReader(clickBook)
+  }
 }
 
 /** 可倚靠：任意邻书均可（含平躺；倚靠平躺时角度更大） */
@@ -832,6 +884,7 @@ async function onFilesPicked(e) {
   let imported = 0
   let skipped = 0
   let failed = 0
+  let lastError = ''
   const seen = new Set()
 
   try {
@@ -859,12 +912,18 @@ async function onFilesPicked(e) {
         book.sortIndex = 0
         const rest = userBooks.value.map((b, i) => ({ ...b, sortIndex: i + 1 }))
         await putLocalBook(book)
+        await putLocalFile(book.id, file, {
+          mimeType: file.type || '',
+          fileName: file.name,
+          extension: book.extension
+        })
         await Promise.all(rest.map((b) => putLocalBook(b)))
         userBooks.value = [book, ...rest]
         imported++
       } catch (err) {
         console.warn('import failed', file.name, err)
         failed++
+        lastError = err?.message || String(err)
       }
     }
   } finally {
@@ -879,12 +938,15 @@ async function onFilesPicked(e) {
     parts.push(imported === 1 ? '已导入 1 本' : `已导入 ${imported} 本`)
   }
   if (skipped) parts.push(`${skipped} 本已在书架`)
-  if (failed) parts.push(`${failed} 本导入失败`)
+  if (failed) {
+    parts.push(`${failed} 本导入失败`)
+    if (lastError) parts.push(lastError.slice(0, 80))
+  }
   if (!parts.length) parts.push('导入失败')
   ElMessage({
     type: imported ? 'success' : failed && !skipped ? 'error' : 'warning',
     message: parts.join('，'),
-    duration: 2500
+    duration: failed ? 4500 : 2500
   })
 }
 </script>
