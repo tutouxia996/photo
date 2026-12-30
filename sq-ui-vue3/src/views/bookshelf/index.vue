@@ -77,14 +77,21 @@
 
     <!-- 纯净竖立：立体书块；悬停出图标，点击图标再选摆放样式 -->
     <div v-else-if="mode === 'upright'" class="shelf-scene upright">
-      <div class="shelf-row" @mouseleave="onRowLeave">
+      <TransitionGroup
+        name="book-move"
+        tag="div"
+        class="shelf-row"
+        @mouseleave="onRowLeave"
+      >
         <div
           v-for="(book, bookIdx) in books"
           :key="book.id"
           class="book"
+          :data-book-id="book.id"
           :class="bookStateClass(book)"
           :style="bookCssVars(book, bookIdx)"
           @mouseenter="activateBook(book.id)"
+          @pointerdown="onBookPointerDown($event, book, bookIdx)"
         >
           <!-- 书本体运动层（可 3D 抽出）；交互控件不放这里，避免点不到 -->
           <div class="book-motion">
@@ -160,7 +167,12 @@
                   :key="opt.id"
                   type="button"
                   class="stance-opt"
-                  :class="{ on: bookStance(book) === opt.id }"
+                  :class="{
+                    on: bookStance(book) === opt.id,
+                    disabled: !canSetStance(book, opt.id)
+                  }"
+                  :disabled="!canSetStance(book, opt.id)"
+                  :title="stanceDisabledReason(book, opt.id)"
                   @click.stop.prevent="setBookStance(book, opt.id)"
                 >
                   {{ opt.label }}
@@ -171,7 +183,7 @@
           </div>
           <div class="book-shade" />
         </div>
-      </div>
+      </TransitionGroup>
       <div class="shelf-board" aria-hidden="true" />
     </div>
 
@@ -256,20 +268,29 @@ const STANCE_IDS = STANCE_OPTIONS.map((o) => o.id)
 const STANCE_STORAGE_KEY = 'sim-shelf-stances'
 const DATA_WIPE_KEY = 'sim-shelf-data-wiped-20260330'
 
-/* 侧倾：够明显，又不过分拉大邻书底缝 */
+/* 侧倾：倚靠竖立/展陈用常规角；倚靠平躺略陡，但要避免叠进邻书 */
 const LEAN_DEG = 8
+const LEAN_DEG_ON_FLAT = 12
 
 const userBooks = ref([])
 const mode = ref(localStorage.getItem('sim-shelf-mode') || 'upright')
 const activeId = ref(null)
 const menuId = ref(null)
+const dragId = ref(null)
+const dragOverIdx = ref(-1)
+const dragDelta = ref({ x: 0, y: 0 })
+const dragSlotW = ref(40)
 const importing = ref(false)
 const importProgress = ref('')
 const fileInputRef = ref(null)
 const stanceMap = ref(loadStanceMap())
 let leaveTimer = 0
+let longPressTimer = 0
+let pressStart = null
+let lastPointer = { x: 0, y: 0 }
 
 const books = computed(() => userBooks.value)
+const LONG_PRESS_MS = 420
 
 function loadStanceMap() {
   try {
@@ -323,19 +344,231 @@ function onPinDown(id) {
 
 function bookStateClass(book) {
   const stance = bookStance(book)
-  const hovering = activeId.value === book.id && !menuId.value
+  const dragging = dragId.value === book.id
+  const hovering =
+    activeId.value === book.id && !menuId.value && !dragId.value
+  const fromIdx = dragId.value
+    ? userBooks.value.findIndex((b) => b.id === dragId.value)
+    : -1
+  const idx = userBooks.value.findIndex((b) => b.id === book.id)
+  const shifting =
+    !!dragId.value &&
+    !dragging &&
+    fromIdx >= 0 &&
+    dragOverIdx.value >= 0 &&
+    fromIdx !== dragOverIdx.value &&
+    ((fromIdx < dragOverIdx.value && idx > fromIdx && idx <= dragOverIdx.value) ||
+      (fromIdx > dragOverIdx.value && idx >= dragOverIdx.value && idx < fromIdx))
   return {
     // 竖立/左倾/右倾悬停时统一抽出；平躺与展陈用各自的轻抬
-    pulled: hovering && (stance === 'upright' || stance === 'leanLeft' || stance === 'leanRight'),
-    dim: activeId.value && activeId.value !== book.id,
+    pulled:
+      hovering &&
+      (stance === 'upright' || stance === 'leanLeft' || stance === 'leanRight'),
+    dim: !dragging && activeId.value && activeId.value !== book.id,
     [`stance-${stance}`]: true,
     active: activeId.value === book.id,
-    'menu-open': menuId.value === book.id
+    'menu-open': menuId.value === book.id,
+    dragging,
+    shifting
+  }
+}
+
+function cancelLongPress() {
+  if (longPressTimer) {
+    clearTimeout(longPressTimer)
+    longPressTimer = 0
+  }
+  pressStart = null
+  window.removeEventListener('pointermove', onPressMove)
+  window.removeEventListener('pointerup', onPressUp)
+  window.removeEventListener('pointercancel', onPressUp)
+  document.body.classList.remove('shelf-dragging')
+}
+
+function dropIndexFromPointer(clientX) {
+  const row = document.querySelector('.shelf-scene.upright .shelf-row')
+  if (!row) return 0
+  // 用布局坐标（offsetLeft），避开 transform 让位后的视觉矩形抖动
+  const xInRow = clientX - row.getBoundingClientRect().left + row.scrollLeft
+  const nodes = [...row.querySelectorAll('.book')]
+  if (!nodes.length) {
+    return Math.max(0, userBooks.value.findIndex((b) => b.id === dragId.value))
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i]
+    if (el.dataset.bookId === dragId.value) continue
+    const mid = el.offsetLeft + el.offsetWidth / 2
+    if (xInRow < mid) {
+      const idx = userBooks.value.findIndex((b) => b.id === el.dataset.bookId)
+      return idx < 0 ? i : idx
+    }
+  }
+  return userBooks.value.length - 1
+}
+
+function onBookPointerDown(e, book, idx) {
+  if (e.button !== 0) return
+  if (e.target.closest?.('.stance-pin, .stance-pop')) return
+  cancelLongPress()
+  lastPointer = { x: e.clientX, y: e.clientY }
+  pressStart = { x: e.clientX, y: e.clientY, id: book.id, idx }
+  longPressTimer = window.setTimeout(() => {
+    longPressTimer = 0
+    if (!pressStart || pressStart.id !== book.id) return
+    pressStart.x = lastPointer.x
+    pressStart.y = lastPointer.y
+    dragDelta.value = { x: 0, y: 0 }
+    dragId.value = book.id
+    dragOverIdx.value = idx
+    menuId.value = null
+    activeId.value = book.id
+    const row = document.querySelector('.shelf-scene.upright .shelf-row')
+    const node = row?.querySelector(`[data-book-id="${book.id}"]`)
+    dragSlotW.value = node ? node.getBoundingClientRect().width : 40
+    document.body.classList.add('shelf-dragging')
+  }, LONG_PRESS_MS)
+  window.addEventListener('pointermove', onPressMove)
+  window.addEventListener('pointerup', onPressUp)
+  window.addEventListener('pointercancel', onPressUp)
+}
+
+function onPressMove(e) {
+  lastPointer = { x: e.clientX, y: e.clientY }
+  if (!pressStart) return
+  if (!dragId.value) {
+    const dx = e.clientX - pressStart.x
+    const dy = e.clientY - pressStart.y
+    if (dx * dx + dy * dy > 64) cancelLongPress()
+    return
+  }
+  e.preventDefault()
+  dragDelta.value = {
+    x: e.clientX - pressStart.x,
+    y: e.clientY - pressStart.y
+  }
+  dragOverIdx.value = dropIndexFromPointer(e.clientX)
+}
+
+async function onPressUp() {
+  const wasDragging = !!dragId.value
+  const fromId = dragId.value
+  const toIdx = dragOverIdx.value
+  const fromIdx = fromId ? userBooks.value.findIndex((b) => b.id === fromId) : -1
+  dragId.value = null
+  dragOverIdx.value = -1
+  dragDelta.value = { x: 0, y: 0 }
+  cancelLongPress()
+  if (!wasDragging || fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return
+  const list = [...userBooks.value]
+  const [item] = list.splice(fromIdx, 1)
+  list.splice(toIdx, 0, item)
+  list.forEach((b, i) => {
+    b.sortIndex = i
+  })
+  userBooks.value = list
+  try {
+    await Promise.all(list.map((b) => putLocalBook({ ...b })))
+  } catch (err) {
+    console.warn('persist order failed', err)
+  }
+  await resolveUnstableLeans()
+}
+
+/** 可倚靠：任意邻书均可（含平躺；倚靠平躺时角度更大） */
+function isLeanSupport(book) {
+  return !!book
+}
+
+/** 当前书侧倾角度：倚靠平躺时更陡 */
+function leanAngleDeg(book, index) {
+  const stance = bookStance(book)
+  if (stance === 'leanLeft') {
+    const left = index > 0 ? books.value[index - 1] : null
+    if (left && bookStance(left) === 'flat') return LEAN_DEG_ON_FLAT
+    return LEAN_DEG
+  }
+  if (stance === 'leanRight') {
+    const right = books.value[index + 1]
+    if (right && bookStance(right) === 'flat') return LEAN_DEG_ON_FLAT
+    return LEAN_DEG
+  }
+  return 0
+}
+
+/**
+ * 侧倾必须朝有依靠的一侧倒下（物理常识）：
+ * - 左倾：左侧有书，或最左一本靠书架左端
+ * - 右倾：右侧必须有书（行内左对齐时末本右侧仍是空位，不能当右墙）
+ */
+function canLeanLeftAt(idx, list) {
+  if (idx < 0 || idx >= list.length) return false
+  return idx === 0 || isLeanSupport(list[idx - 1])
+}
+
+function canLeanRightAt(idx, list) {
+  if (idx < 0 || idx >= list.length) return false
+  return isLeanSupport(list[idx + 1])
+}
+
+function canSetStance(book, stance) {
+  if (!STANCE_IDS.includes(stance)) return false
+  const list = userBooks.value
+  const idx = list.findIndex((b) => b.id === book.id)
+  if (idx < 0) return false
+  if (stance === 'leanLeft') return canLeanLeftAt(idx, list)
+  if (stance === 'leanRight') return canLeanRightAt(idx, list)
+  return true
+}
+
+function stanceDisabledReason(book, stance) {
+  if (canSetStance(book, stance)) return ''
+  if (stance === 'leanLeft') return '左侧没有可倚靠的书或书架左端，无法左倾'
+  if (stance === 'leanRight') return '右侧没有可倚靠的书，无法右倾'
+  return ''
+}
+
+/**
+ * 侧倾失稳 → 平躺：倾靠侧既没有邻书、也不在对应书架端
+ */
+async function resolveUnstableLeans() {
+  const list = userBooks.value
+  if (!list.length) return
+  const nextMap = { ...stanceMap.value }
+  const changed = []
+  for (let i = 0; i < list.length; i++) {
+    const book = list[i]
+    const s = nextMap[book.id] || book.stance || 'upright'
+    let next = s
+    if (s === 'leanLeft' && !canLeanLeftAt(i, list)) next = 'flat'
+    if (s === 'leanRight' && !canLeanRightAt(i, list)) next = 'flat'
+    if (next !== s) {
+      nextMap[book.id] = next
+      changed.push({ book, stance: next })
+    }
+  }
+  if (!changed.length) return
+  stanceMap.value = nextMap
+  persistStanceMap()
+  for (const { book, stance } of changed) {
+    const idx = userBooks.value.findIndex((b) => b.id === book.id)
+    if (idx < 0) continue
+    const updated = { ...userBooks.value[idx], stance }
+    userBooks.value.splice(idx, 1, updated)
+    try {
+      await putLocalBook(updated)
+    } catch (e) {
+      console.warn('resolve lean failed', e)
+    }
   }
 }
 
 async function setBookStance(book, stance) {
   if (!STANCE_IDS.includes(stance)) return
+  if (!canSetStance(book, stance)) {
+    const tip = stanceDisabledReason(book, stance)
+    if (tip) ElMessage.warning(tip)
+    return
+  }
   activateBook(book.id)
   stanceMap.value = { ...stanceMap.value, [book.id]: stance }
   persistStanceMap()
@@ -351,6 +584,7 @@ async function setBookStance(book, stance) {
       console.warn('save stance failed', e)
     }
   }
+  await resolveUnstableLeans()
 }
 
 function onRowLeave() {
@@ -399,7 +633,14 @@ onMounted(async () => {
       }
     }
     persistStanceMap()
+    fixed.sort(
+      (a, b) => (a.sortIndex ?? a.createdAt ?? 0) - (b.sortIndex ?? b.createdAt ?? 0)
+    )
+    fixed.forEach((b, i) => {
+      b.sortIndex = i
+    })
     userBooks.value = fixed
+    await resolveUnstableLeans()
   } catch (e) {
     console.warn('load local books failed', e)
   }
@@ -407,6 +648,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (leaveTimer) clearTimeout(leaveTimer)
+  cancelLongPress()
   document.querySelector('.app-main')?.classList.remove('shelf-overflow')
 })
 
@@ -431,22 +673,47 @@ function spineUrl(book) {
 }
 
 /** 书顶水平偏移（rotateZ）≈ h·sinθ */
-function leanTipX(book) {
-  return Math.ceil(book.spineHeight * Math.sin((LEAN_DEG * Math.PI) / 180))
+function leanTipX(book, index) {
+  const deg = leanAngleDeg(book, index) || LEAN_DEG
+  return Math.ceil(book.spineHeight * Math.sin((deg * Math.PI) / 180))
 }
 
 /**
- * 与下一本间距：
- * - 同向 / 相背：贴紧
- * - 相向 / 顶进：按 tip 让位（0.9 倍，顶部轻靠、底缝不至于过大）
+ * 与下一本间距：平躺贴紧；展陈/竖立按 tip 靠到侧棱
  */
 function leanGapAfter(book, index) {
   const next = books.value[index + 1]
   if (!next) return 1
   const a = bookStance(book)
   const b = bookStance(next)
-  const tipA = leanTipX(book)
-  const tipB = leanTipX(next)
+  const tipA = leanTipX(book, index)
+  const tipB = leanTipX(next, index + 1)
+
+  // 平躺：按抬起量留最小缝，避免底角叠进平躺，又不撑出大空档
+  if (a === 'leanRight' && b === 'flat') {
+    const deg = leanAngleDeg(book, index) || LEAN_DEG
+    return Math.max(3, Math.ceil(book.spineWidth * Math.sin((deg * Math.PI) / 180)))
+  }
+  if (a === 'flat' && b === 'leanLeft') {
+    const deg = leanAngleDeg(next, index + 1) || LEAN_DEG
+    return Math.max(3, Math.ceil(next.spineWidth * Math.sin((deg * Math.PI) / 180)))
+  }
+  if (a === 'leanLeft' && b === 'flat') {
+    const deg = leanAngleDeg(book, index) || LEAN_DEG
+    return Math.max(3, Math.ceil(book.spineWidth * Math.sin((deg * Math.PI) / 180)))
+  }
+  if (a === 'flat' && b === 'leanRight') {
+    const deg = leanAngleDeg(next, index + 1) || LEAN_DEG
+    return Math.max(3, Math.ceil(next.spineWidth * Math.sin((deg * Math.PI) / 180)))
+  }
+  if (a === 'flat' || b === 'flat') return 2
+
+  // 展陈全高：书脊顶到侧棱即可，间距 ≈ tip（看起来仍是靠在一起）
+  if (a === 'leanRight' && b === 'showcase') return Math.max(4, Math.round(tipA * 0.92))
+  if (a === 'showcase' && b === 'leanLeft') return Math.max(4, Math.round(tipB * 0.92))
+  if (a === 'leanLeft' && b === 'showcase') return Math.max(4, Math.round(tipA * 0.5))
+  if (a === 'showcase' && b === 'leanRight') return Math.max(4, Math.round(tipB * 0.5))
+  if (a === 'showcase' || b === 'showcase') return 4
 
   if (a === 'leanRight' && b === 'leanRight') return 0
   if (a === 'leanLeft' && b === 'leanLeft') return 0
@@ -457,19 +724,47 @@ function leanGapAfter(book, index) {
   return 1
 }
 
+/** 平躺/展陈左右外边距：旁有侧倾时取消，贴齐端头 */
+function sidePad(book, index) {
+  const stance = bookStance(book)
+  if (stance !== 'flat' && stance !== 'showcase') {
+    return { left: 0, right: 0 }
+  }
+  const prev = index > 0 ? books.value[index - 1] : null
+  const next = books.value[index + 1]
+  const leanish = (b) => {
+    if (!b) return false
+    const s = bookStance(b)
+    return s === 'leanLeft' || s === 'leanRight'
+  }
+  const base = stance === 'flat' ? 2 : 4
+  if (stance === 'flat') {
+    return {
+      left: leanish(prev) ? 0 : base,
+      right: leanish(next) ? 0 : base
+    }
+  }
+  return { left: base, right: base }
+}
+
 function bookCssVars(book, index = 0) {
   // 书块进深 ≈ 封面可见宽度；抽出侧倾时露出侧面
   const depth = Math.max(48, Math.round(book.spineHeight * 0.48))
   const stance = bookStance(book)
-  const coverW = Math.max(56, Math.round(book.spineHeight * 0.46))
+  // 展陈封面宽高比约 2:3，过窄会被 cover 裁切显得不全
+  const coverW = Math.max(72, Math.round(book.spineHeight * 0.68))
   // 平躺：书脊横放——宽=书高、高=书脊厚
   const flatW = book.spineHeight
   const flatH = Math.max(12, book.spineWidth)
   const leanGap = leanGapAfter(book, index)
-  const leanRad = (LEAN_DEG * Math.PI) / 180
-  // 远底角下沉量：抬起后最低点贴齐搁板，不穿出书架
-  const leanLift = Math.ceil(book.spineWidth * Math.sin(leanRad))
-  return {
+  const pad = sidePad(book, index)
+  const leanDeg = leanAngleDeg(book, index)
+  // 抬起 = 远底角下沉量，旋转后最低点刚好落在搁板上（紧贴，不被裁切/遮挡）
+  const leanLift =
+    stance === 'leanLeft' || stance === 'leanRight'
+      ? Math.ceil(book.spineWidth * Math.sin((leanDeg * Math.PI) / 180))
+      : 0
+  const vars = {
     '--bw': book.spineWidth + 'px',
     '--bh': book.spineHeight + 'px',
     '--bd': depth + 'px',
@@ -478,15 +773,39 @@ function bookCssVars(book, index = 0) {
     '--flat-h': flatH + 'px',
     '--lean-gap': leanGap + 'px',
     '--lean-lift': leanLift + 'px',
-    '--lean': stance === 'leanLeft' ? `-${LEAN_DEG}deg` : stance === 'leanRight' ? `${LEAN_DEG}deg` : '0deg'
+    '--side-l': pad.left + 'px',
+    '--side-r': pad.right + 'px',
+    '--lean':
+      stance === 'leanLeft' ? `-${leanDeg}deg` : stance === 'leanRight' ? `${leanDeg}deg` : '0deg',
+    '--drag-x': '0px',
+    '--drag-y': '0px',
+    '--shift-x': '0px'
   }
+  if (dragId.value === book.id) {
+    vars['--drag-x'] = dragDelta.value.x + 'px'
+    vars['--drag-y'] = dragDelta.value.y + 'px'
+  } else if (dragId.value) {
+    const fromIdx = userBooks.value.findIndex((b) => b.id === dragId.value)
+    const toIdx = dragOverIdx.value
+    const gap = dragSlotW.value + 6
+    if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+      if (fromIdx < toIdx && index > fromIdx && index <= toIdx) {
+        vars['--shift-x'] = -gap + 'px'
+      } else if (fromIdx > toIdx && index >= toIdx && index < fromIdx) {
+        vars['--shift-x'] = gap + 'px'
+      }
+    }
+  }
+  return vars
 }
 
 function coverCssVars(book) {
-  const w = 86 + (book.spineWidth % 20)
+  // 展陈网格：按书脊高度估封面，宽高比约 2:3，避免裁切
+  const ch = Math.max(160, Math.round(book.spineHeight * 0.92))
+  const cw = Math.max(110, Math.round(ch * 0.68))
   return {
-    '--cw': w + 'px',
-    '--ch': Math.round(w * 1.42) + 'px',
+    '--cw': cw + 'px',
+    '--ch': ch + 'px',
     '--sw': Math.max(10, Math.round(book.spineWidth * 0.55)) + 'px'
   }
 }
@@ -537,8 +856,11 @@ async function onFilesPicked(e) {
           continue
         }
         const book = await processLocalFile(file)
+        book.sortIndex = 0
+        const rest = userBooks.value.map((b, i) => ({ ...b, sortIndex: i + 1 }))
         await putLocalBook(book)
-        userBooks.value = [book, ...userBooks.value]
+        await Promise.all(rest.map((b) => putLocalBook(b)))
+        userBooks.value = [book, ...rest]
         imported++
       } catch (err) {
         console.warn('import failed', file.name, err)
@@ -549,6 +871,8 @@ async function onFilesPicked(e) {
     importing.value = false
     importProgress.value = ''
   }
+
+  if (imported) await resolveUnstableLeans()
 
   const parts = []
   if (imported) {
@@ -743,22 +1067,49 @@ async function onFilesPicked(e) {
     width 0.28s ease,
     height 0.28s ease,
     margin 0.28s ease;
+  touch-action: none;
+  user-select: none;
 
-  /* 静置层级：展陈略高、平躺略低；交互时必须再抬，否则倾斜规则会盖掉 */
+  &.shifting {
+    transform: translate3d(var(--shift-x), 0, 0);
+    transition: transform 0.3s cubic-bezier(0.22, 0.82, 0.25, 1);
+  }
+
+  &.dragging {
+    z-index: 200;
+    cursor: grabbing;
+    opacity: 1;
+    pointer-events: none;
+    /* 跟手拖拽：直接跟鼠标位移，不做过渡 */
+    transform: translate3d(var(--drag-x), var(--drag-y), 0) scale(1.06);
+    transition: none !important;
+    filter: drop-shadow(0 16px 28px rgba(20, 20, 30, 0.28));
+    will-change: transform;
+
+    .stance-pin,
+    .stance-pop {
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+
+  /* 静置同级：互不遮挡靠间距，不靠谁压谁 */
   &.stance-flat {
     width: var(--flat-w);
     height: var(--flat-h);
-    margin-left: 4px;
-    margin-right: calc(4px + var(--lean-gap, 0px));
-    z-index: 1;
+    margin-left: var(--side-l, 2px);
+    margin-right: calc(var(--side-r, 2px) + var(--lean-gap, 0px));
+    z-index: 2;
     perspective: none;
   }
 
   &.stance-showcase {
     width: var(--cw);
-    margin-left: 4px;
-    margin-right: calc(4px + var(--lean-gap, 0px));
-    z-index: 3;
+    height: var(--bh);
+    margin-left: var(--side-l, 4px);
+    margin-right: calc(var(--side-r, 4px) + var(--lean-gap, 0px));
+    z-index: 2;
+    perspective: 720px;
   }
 
   /* 倾斜：槽宽=书脊宽；切勿写 margin:0，否则会清掉 --lean-gap */
@@ -767,6 +1118,7 @@ async function onFilesPicked(e) {
     width: var(--bw);
     margin-left: 0;
     margin-right: var(--lean-gap, 2px);
+    z-index: 2;
   }
 
   /* 交互置顶：写在 stance 之后，保证倾斜/平躺悬停不被邻书挡住 */
@@ -815,18 +1167,20 @@ async function onFilesPicked(e) {
   transform-style: preserve-3d;
 }
 
-/* 倾斜：rotateZ 保持矩形；按远底角下沉量抬起，最低点贴搁板、不穿出书架 */
+/*
+ * 倾斜：先抬起 lean-lift 再旋转，整本四边形在搁板之上，最低点紧贴搁板线（不被裁切/遮挡）。
+ */
 .book.stance-leanLeft .book-motion {
   left: 0;
   bottom: 0;
-  transform: translateY(calc(-1 * var(--lean-lift))) rotateZ(var(--lean));
+  transform: translateY(calc(-1 * var(--lean-lift, 0px))) rotateZ(var(--lean));
   transform-origin: 100% 100%;
 }
 
 .book.stance-leanRight .book-motion {
   left: 0;
   bottom: 0;
-  transform: translateY(calc(-1 * var(--lean-lift))) rotateZ(var(--lean));
+  transform: translateY(calc(-1 * var(--lean-lift, 0px))) rotateZ(var(--lean));
   transform-origin: 0 100%;
 }
 
@@ -841,6 +1195,7 @@ async function onFilesPicked(e) {
   width: var(--cw);
   height: var(--bh);
   transform: none;
+  transform-style: preserve-3d;
 }
 
 /* 竖立抽出：上浮 + 前伸 + 侧转露封面 */
@@ -850,15 +1205,15 @@ async function onFilesPicked(e) {
   transform: translate3d(0, -14px, 40px) rotateY(-22deg) rotateX(-4deg);
 }
 
-/* 左/右倾抽出：在 lean-lift 之上再上浮，侧转露侧面 */
+/* 左/右倾抽出：上浮 + 侧转露侧面 */
 .book.pulled.stance-leanLeft .book-motion {
-  transform: translate3d(0, calc(-14px - var(--lean-lift)), 36px) rotateZ(var(--lean))
+  transform: translate3d(0, calc(-14px - var(--lean-lift, 0px)), 36px) rotateZ(var(--lean))
     rotateY(-20deg) rotateX(-3deg);
   transform-origin: 100% 100%;
 }
 
 .book.pulled.stance-leanRight .book-motion {
-  transform: translate3d(0, calc(-14px - var(--lean-lift)), 36px) rotateZ(var(--lean))
+  transform: translate3d(0, calc(-14px - var(--lean-lift, 0px)), 36px) rotateZ(var(--lean))
     rotateY(-20deg) rotateX(-3deg);
   transform-origin: 0 100%;
 }
@@ -895,14 +1250,14 @@ async function onFilesPicked(e) {
 .book.stance-leanLeft .book-chrome {
   left: 0;
   bottom: 0;
-  transform: translateY(calc(-1 * var(--lean-lift))) rotateZ(var(--lean));
+  transform: translateY(calc(-1 * var(--lean-lift, 0px))) rotateZ(var(--lean));
   transform-origin: 100% 100%;
 }
 
 .book.stance-leanRight .book-chrome {
   left: 0;
   bottom: 0;
-  transform: translateY(calc(-1 * var(--lean-lift))) rotateZ(var(--lean));
+  transform: translateY(calc(-1 * var(--lean-lift, 0px))) rotateZ(var(--lean));
   transform-origin: 0 100%;
 }
 
@@ -919,11 +1274,11 @@ async function onFilesPicked(e) {
 }
 
 .book.active.stance-leanLeft .book-chrome {
-  transform: translate3d(0, calc(-14px - var(--lean-lift)), 0) rotateZ(var(--lean));
+  transform: translate3d(0, calc(-14px - var(--lean-lift, 0px)), 0) rotateZ(var(--lean));
 }
 
 .book.active.stance-leanRight .book-chrome {
-  transform: translate3d(0, calc(-14px - var(--lean-lift)), 0) rotateZ(var(--lean));
+  transform: translate3d(0, calc(-14px - var(--lean-lift, 0px)), 0) rotateZ(var(--lean));
 }
 
 .book.active.stance-upright .book-chrome,
@@ -940,37 +1295,40 @@ async function onFilesPicked(e) {
   transform: translate3d(0, -10px, 0);
 }
 
-/* ===== 书脊上方锚点图标 ===== */
+/* ===== 书脊内部锚点：水平居中、靠上 ===== */
 .stance-pin {
   position: absolute;
-  left: 50%;
-  top: -36px;
-  transform: translateX(-50%);
-  width: 32px;
-  height: 32px;
+  left: 0;
+  right: 0;
+  top: 6px;
+  margin-left: auto;
+  margin-right: auto;
+  width: clamp(14px, calc(var(--bw) * 0.72), 20px);
+  height: clamp(14px, calc(var(--bw) * 0.72), 20px);
   border: 0;
   border-radius: 50%;
-  background: rgba(40, 40, 44, 0.94);
+  background: rgba(40, 40, 44, 0.88);
   color: #fff;
   display: grid;
   place-items: center;
   cursor: pointer;
   pointer-events: auto;
   z-index: 130;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
+  /* 不用 translate 居中，避免被父级 transform 带偏 */
+  transform: none;
 
-  /* 扩大可点热区，避免点偏 */
   &::before {
     content: '';
     position: absolute;
-    inset: -12px;
+    inset: -8px;
   }
 
   svg {
-    width: 14px;
-    height: 14px;
+    width: 55%;
+    height: 55%;
     pointer-events: none;
   }
 
@@ -980,11 +1338,26 @@ async function onFilesPicked(e) {
   }
 }
 
-/* ===== 点击图标后的摆放菜单 ===== */
+.book.stance-flat .stance-pin {
+  top: 0;
+  bottom: 0;
+  margin-top: auto;
+  margin-bottom: auto;
+  width: 16px;
+  height: 16px;
+}
+
+.book.stance-showcase .stance-pin {
+  top: 8px;
+  width: 20px;
+  height: 20px;
+}
+
+/* ===== 点击图标后的摆放菜单（浮在书上方） ===== */
 .stance-pop {
   position: absolute;
   left: 50%;
-  bottom: calc(100% + 34px);
+  bottom: calc(100% + 10px);
   transform: translateX(-50%);
   z-index: 140;
   pointer-events: auto;
@@ -1039,8 +1412,15 @@ async function onFilesPicked(e) {
     }
   }
 
-  &:hover {
+  &:hover:not(:disabled) {
     color: #fff;
+  }
+
+  &.disabled,
+  &:disabled {
+    opacity: 0.36;
+    cursor: not-allowed;
+    color: rgba(255, 255, 255, 0.42);
   }
 }
 
@@ -1108,28 +1488,39 @@ async function onFilesPicked(e) {
 }
 
 .cover-front-idle {
+  position: absolute;
+  left: 0;
+  top: 0;
   width: var(--cw);
   height: var(--bh);
   border-radius: 1px;
   background: #1a1a1a;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.2),
+    2px 0 6px rgba(0, 0, 0, 0.12);
   overflow: hidden;
+  transform: translateZ(0.5px);
 
   img {
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
+    object-position: center center;
     display: block;
+    background: #1a1a1a;
   }
 }
 
 .cover-spine-mini {
+  position: absolute;
   width: var(--bw);
   height: var(--bh);
   left: 0;
+  top: 0;
   transform-origin: left center;
-  transform: rotateY(-90deg);
+  transform: rotateY(-90deg) translateZ(0);
   background: linear-gradient(90deg, #2a2a2a, #555 45%, #1f1f1f);
+  box-shadow: inset -1px 0 0 rgba(0, 0, 0, 0.35);
 }
 
 /* 平躺：书脊横放朝外，贴搁板 */
@@ -1308,7 +1699,7 @@ async function onFilesPicked(e) {
   right: 8%;
 }
 
-/* 搁板：在书脚之下承托，不负边距回切 */
+/* 搁板：只做承托阴影，不再盖住书脚（否则展陈/竖立会像悬空） */
 .shelf-board {
   position: relative;
   z-index: 1;
@@ -1390,12 +1781,14 @@ async function onFilesPicked(e) {
   width: var(--cw);
   height: var(--ch);
   border-radius: 1px;
+  background: #1a1a1a;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
 
   img {
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
+    object-position: center center;
     display: block;
   }
 }
@@ -1451,5 +1844,24 @@ async function onFilesPicked(e) {
 /* 书架页放开主区裁切，否则书上方气泡会被 .app-main overflow:hidden 吃掉 */
 .app-main.shelf-overflow {
   overflow: visible;
+}
+
+/* 松手落位：TransitionGroup FLIP */
+.book-move-move {
+  transition: transform 0.34s cubic-bezier(0.22, 0.82, 0.25, 1);
+}
+
+.book.dragging.book-move-move {
+  transition: none;
+}
+
+/* 长按拖拽时禁止选中；其它书用 shift 平滑让位 */
+body.shelf-dragging {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+body.shelf-dragging .book:not(.dragging) {
+  transition: transform 0.3s cubic-bezier(0.22, 0.82, 0.25, 1);
 }
 </style>

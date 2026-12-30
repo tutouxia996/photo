@@ -47,7 +47,10 @@ export async function listLocalBooks() {
     req.onsuccess = () => {
       db.close()
       const rows = req.result || []
-      rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      rows.sort(
+        (a, b) =>
+          (a.sortIndex ?? a.createdAt ?? 0) - (b.sortIndex ?? b.createdAt ?? 0)
+      )
       resolve(rows)
     }
     req.onerror = () => {
