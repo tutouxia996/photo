@@ -34,9 +34,51 @@
         </div>
         <div class="shelf-actions">
           <button
+            v-if="userBooks.length"
+            type="button"
+            class="action-btn"
+            :class="{ on: selectMode }"
+            :title="selectMode ? '退出多选' : '多选图书'"
+            @click="toggleSelectMode"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z"
+              />
+            </svg>
+            <span>{{ selectMode ? '取消多选' : '多选' }}</span>
+          </button>
+          <button
+            v-if="selectMode"
+            type="button"
+            class="action-btn"
+            :disabled="!selectedCount"
+            title="全选 / 取消全选"
+            @click="toggleSelectAll"
+          >
+            <span>{{ allSelected ? '取消全选' : '全选' }}</span>
+          </button>
+          <button
+            v-if="selectMode"
+            type="button"
+            class="action-btn danger"
+            :disabled="!selectedCount || deleting"
+            title="删除选中图书"
+            @click="deleteSelected"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"
+              />
+            </svg>
+            <span>{{ deleting ? '删除中…' : `删除${selectedCount ? ` (${selectedCount})` : ''}` }}</span>
+          </button>
+          <button
             type="button"
             class="import-btn"
-            :disabled="importing"
+            :disabled="importing || selectMode"
             title="从本地文件导入 epub/pdf/txt 等图书"
             @click="triggerImport"
           >
@@ -59,12 +101,17 @@
         </div>
       </div>
       <p class="shelf-desc">
-        {{
-          mode === 'showcase'
-            ? '全部封面朝外正面展示，自适应精装网格架'
-            : '全部垂直立放书脊，空间利用率高'
-        }}
-        · 点击书籍阅读 · 长按拖拽排序
+        <template v-if="selectMode">
+          多选模式 · 点击书籍勾选 · 已选 {{ selectedCount }} 本
+        </template>
+        <template v-else>
+          {{
+            mode === 'showcase'
+              ? '全部封面朝外正面展示，自适应精装网格架'
+              : '全部垂直立放书脊，空间利用率高'
+          }}
+          · 点击书籍阅读 · 长按拖拽排序
+        </template>
         <template v-if="userBooks.length">
           · 已导入 {{ userBooks.length }} 本本地书
         </template>
@@ -94,6 +141,19 @@
           @mouseenter="activateBook(book.id)"
           @pointerdown="onBookPointerDown($event, book, bookIdx)"
         >
+          <span
+            v-if="selectMode"
+            class="select-mark"
+            :class="{ on: isSelected(book.id) }"
+            aria-hidden="true"
+          >
+            <svg v-if="isSelected(book.id)" viewBox="0 0 24 24">
+              <path
+                fill="currentColor"
+                d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z"
+              />
+            </svg>
+          </span>
           <!-- 书本体运动层（可 3D 抽出）；交互控件不放这里，避免点不到 -->
           <div class="book-motion">
             <div class="book-cube">
@@ -140,7 +200,7 @@
           </div>
 
           <!-- 交互层：只跟倾斜角走（2D），不进 3D 抽出，保证可点 -->
-          <div class="book-chrome" @mouseenter="activateBook(book.id)">
+          <div v-if="!selectMode" class="book-chrome" @mouseenter="activateBook(book.id)">
             <button
               v-show="activeId === book.id"
               type="button"
@@ -200,11 +260,27 @@
             v-for="book in row"
             :key="book.id"
             class="cover-3d"
-            :class="{ pulled: activeId === book.id }"
+            :class="{
+              pulled: !selectMode && activeId === book.id,
+              selected: selectMode && isSelected(book.id)
+            }"
             :style="coverCssVars(book)"
             @mouseenter="activateBook(book.id)"
-            @click="openReader(book)"
+            @click="onShowcaseClick(book)"
           >
+            <span
+              v-if="selectMode"
+              class="select-mark cover"
+              :class="{ on: isSelected(book.id) }"
+              aria-hidden="true"
+            >
+              <svg v-if="isSelected(book.id)" viewBox="0 0 24 24">
+                <path
+                  fill="currentColor"
+                  d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z"
+                />
+              </svg>
+            </span>
             <div class="cover-rig">
               <div class="face cover-front">
                 <img :src="coverUrl(book)" :alt="book.shortTitle" draggable="false" />
@@ -228,7 +304,7 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   IMPORT_ACCEPT,
   isImportableFile,
@@ -238,6 +314,7 @@ import {
 } from './importBook'
 import {
   clearAllLocalBooks,
+  deleteLocalBook,
   findLocalByTitleExt,
   hasLocalFile,
   isReadableExt,
@@ -292,6 +369,9 @@ const importing = ref(false)
 const importProgress = ref('')
 const fileInputRef = ref(null)
 const readingBook = ref(null)
+const selectMode = ref(false)
+const selectedIds = ref(new Set())
+const deleting = ref(false)
 const stanceMap = ref(loadStanceMap())
 let leaveTimer = 0
 let longPressTimer = 0
@@ -300,7 +380,89 @@ let lastPointer = { x: 0, y: 0 }
 let pressMoved = false
 
 const books = computed(() => userBooks.value)
+const selectedCount = computed(() => selectedIds.value.size)
+const allSelected = computed(
+  () => userBooks.value.length > 0 && selectedIds.value.size === userBooks.value.length
+)
 const LONG_PRESS_MS = 420
+
+function isSelected(id) {
+  return selectedIds.value.has(id)
+}
+
+function toggleSelectMode() {
+  selectMode.value = !selectMode.value
+  selectedIds.value = new Set()
+  menuId.value = null
+  if (selectMode.value) {
+    dragId.value = null
+    document.body.classList.remove('shelf-dragging')
+  }
+}
+
+function toggleSelectAll() {
+  if (allSelected.value) {
+    selectedIds.value = new Set()
+    return
+  }
+  selectedIds.value = new Set(userBooks.value.map((b) => b.id))
+}
+
+function toggleBookSelected(id) {
+  const next = new Set(selectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedIds.value = next
+}
+
+function onShowcaseClick(book) {
+  if (selectMode.value) {
+    toggleBookSelected(book.id)
+    return
+  }
+  openReader(book)
+}
+
+async function deleteSelected() {
+  const ids = [...selectedIds.value]
+  if (!ids.length || deleting.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除选中的 ${ids.length} 本图书？此操作不可恢复。`,
+      '删除图书',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+
+  deleting.value = true
+  try {
+    await Promise.all(ids.map((id) => deleteLocalBook(id)))
+    const idSet = new Set(ids)
+    userBooks.value = userBooks.value
+      .filter((b) => !idSet.has(b.id))
+      .map((b, i) => ({ ...b, sortIndex: i }))
+    const nextStance = { ...stanceMap.value }
+    for (const id of ids) delete nextStance[id]
+    stanceMap.value = nextStance
+    persistStanceMap()
+    selectedIds.value = new Set()
+    if (!userBooks.value.length) selectMode.value = false
+    try {
+      await Promise.all(userBooks.value.map((b) => putLocalBook(b)))
+    } catch (e) {
+      console.warn('persist after delete failed', e)
+    }
+    await resolveUnstableLeans()
+    ElMessage.success(ids.length === 1 ? '已删除 1 本' : `已删除 ${ids.length} 本`)
+  } catch (e) {
+    console.warn('delete books failed', e)
+    ElMessage.error('删除失败')
+  } finally {
+    deleting.value = false
+  }
+}
 
 function loadStanceMap() {
   try {
@@ -372,14 +534,20 @@ function bookStateClass(book) {
   return {
     // 竖立/左倾/右倾悬停时统一抽出；平躺与展陈用各自的轻抬
     pulled:
+      !selectMode.value &&
       hovering &&
       (stance === 'upright' || stance === 'leanLeft' || stance === 'leanRight'),
-    dim: !dragging && activeId.value && activeId.value !== book.id,
+    dim:
+      !dragging &&
+      ((selectMode.value && selectedIds.value.size > 0 && !isSelected(book.id)) ||
+        (!selectMode.value && activeId.value && activeId.value !== book.id)),
     [`stance-${stance}`]: true,
-    active: activeId.value === book.id,
-    'menu-open': menuId.value === book.id,
-    dragging,
-    shifting
+    active: !selectMode.value && activeId.value === book.id,
+    'menu-open': !selectMode.value && menuId.value === book.id,
+    selected: selectMode.value && isSelected(book.id),
+    'select-mode': selectMode.value,
+    dragging: !selectMode.value && dragging,
+    shifting: !selectMode.value && shifting
   }
 }
 
@@ -448,21 +616,24 @@ function onBookPointerDown(e, book, idx) {
   pressMoved = false
   lastPointer = { x: e.clientX, y: e.clientY }
   pressStart = { x: e.clientX, y: e.clientY, id: book.id, idx, book }
-  longPressTimer = window.setTimeout(() => {
-    longPressTimer = 0
-    if (!pressStart || pressStart.id !== book.id) return
-    pressStart.x = lastPointer.x
-    pressStart.y = lastPointer.y
-    dragDelta.value = { x: 0, y: 0 }
-    dragId.value = book.id
-    dragOverIdx.value = idx
-    menuId.value = null
-    activeId.value = book.id
-    const row = document.querySelector('.shelf-scene.upright .shelf-row')
-    const node = row?.querySelector(`[data-book-id="${book.id}"]`)
-    dragSlotW.value = node ? node.getBoundingClientRect().width : 40
-    document.body.classList.add('shelf-dragging')
-  }, LONG_PRESS_MS)
+  // 多选模式：短按勾选，不进入拖拽
+  if (!selectMode.value) {
+    longPressTimer = window.setTimeout(() => {
+      longPressTimer = 0
+      if (!pressStart || pressStart.id !== book.id) return
+      pressStart.x = lastPointer.x
+      pressStart.y = lastPointer.y
+      dragDelta.value = { x: 0, y: 0 }
+      dragId.value = book.id
+      dragOverIdx.value = idx
+      menuId.value = null
+      activeId.value = book.id
+      const row = document.querySelector('.shelf-scene.upright .shelf-row')
+      const node = row?.querySelector(`[data-book-id="${book.id}"]`)
+      dragSlotW.value = node ? node.getBoundingClientRect().width : 40
+      document.body.classList.add('shelf-dragging')
+    }, LONG_PRESS_MS)
+  }
   window.addEventListener('pointermove', onPressMove)
   window.addEventListener('pointerup', onPressUp)
   window.addEventListener('pointercancel', onPressUp)
@@ -516,8 +687,12 @@ async function onPressUp() {
     await resolveUnstableLeans()
     return
   }
-  // 短按打开阅读（菜单打开时先关掉菜单）
+  // 短按：多选勾选 / 打开阅读
   if (clickBook) {
+    if (selectMode.value) {
+      toggleBookSelected(clickBook.id)
+      return
+    }
     if (menuWasOpen) {
       menuId.value = null
       return
@@ -958,8 +1133,9 @@ async function onFilesPicked(e) {
   --bg0: #f7f7f8;
   --bg1: #ffffff;
   min-height: calc(100vh - 84px);
-  margin: -20px;
-  padding: 28px 36px 80px;
+  /* 左右/底部拉满；顶部不要负 margin，否则会顶进 TagsView 把导航遮住 */
+  margin: 0 -20px -20px;
+  padding: 20px 36px 80px;
   /* 贴近 Cmbok 书架主区：近白、少花纹 */
   background: #f6f6f7;
   color: var(--ink);
@@ -967,15 +1143,19 @@ async function onFilesPicked(e) {
   /* 只用 clip 横向，避免 overflow-x:hidden 把 overflow-y 算成 auto 裁切气泡 */
   overflow-x: clip;
   overflow-y: visible;
+  position: relative;
+  z-index: 0;
 }
 
 .shelf-top {
   margin-bottom: 28px;
+  position: relative;
+  z-index: 1;
 }
 
 .shelf-top-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 14px;
   flex-wrap: wrap;
 }
@@ -985,6 +1165,56 @@ async function onFilesPicked(e) {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  max-width: min(100%, 520px);
+  justify-content: flex-end;
+}
+
+.action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 999px;
+  background: #fff;
+  color: #1c1c1e;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.05);
+  transition: opacity 0.2s ease, transform 0.2s ease, background 0.2s ease;
+
+  svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  &:hover:not(:disabled) {
+    transform: translateY(-1px);
+  }
+
+  &.on {
+    background: #111;
+    color: #fff;
+    border-color: #111;
+  }
+
+  &.danger {
+    color: #b42318;
+    border-color: rgba(180, 35, 24, 0.18);
+  }
+
+  &.danger:hover:not(:disabled) {
+    background: #fff5f4;
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+    transform: none;
+  }
 }
 
 .import-btn {
@@ -1014,8 +1244,52 @@ async function onFilesPicked(e) {
 
   &:disabled {
     opacity: 0.55;
-    cursor: wait;
+    cursor: not-allowed;
   }
+}
+
+.select-mark {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  z-index: 8;
+  width: 20px;
+  height: 20px;
+  margin-left: -10px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.95);
+  background: rgba(28, 28, 30, 0.35);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+
+  svg {
+    width: 14px;
+    height: 14px;
+    color: #fff;
+  }
+
+  &.on {
+    background: #111;
+  }
+
+  &.cover {
+    top: 8px;
+    left: 8px;
+    margin-left: 0;
+  }
+}
+
+.book.selected .book-motion,
+.cover-3d.selected .cover-rig {
+  outline: 2px solid #111;
+  outline-offset: 2px;
+}
+
+.book.select-mode {
+  cursor: pointer;
 }
 
 .file-input {
@@ -1887,8 +2161,8 @@ async function onFilesPicked(e) {
 
 @media (max-width: 768px) {
   .cmbok-shelf {
-    margin: -12px;
-    padding: 18px 14px 48px;
+    margin: 0 -12px -12px;
+    padding: 16px 14px 48px;
   }
 
   .shelf-title {

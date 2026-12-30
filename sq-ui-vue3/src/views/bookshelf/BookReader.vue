@@ -23,6 +23,16 @@
         <div class="bar-right">
           <template v-if="engine === 'pdf' || engine === 'txt'">
             <button
+              v-if="engine === 'pdf'"
+              type="button"
+              class="bar-btn ghost"
+              :class="{ on: pdfSpread }"
+              title="左右双页 / 单页"
+              @click="togglePdfSpread"
+            >
+              {{ pdfSpread ? '双页' : '单页' }}
+            </button>
+            <button
               type="button"
               class="bar-btn ghost"
               :disabled="page <= 1 || loading"
@@ -30,11 +40,11 @@
             >
               上一页
             </button>
-            <span class="bar-page">{{ page }} / {{ pageCount || '…' }}</span>
+            <span class="bar-page">{{ pdfPageLabel }}</span>
             <button
               type="button"
               class="bar-btn ghost"
-              :disabled="page >= pageCount || loading"
+              :disabled="atLastPdfSpread || loading"
               @click="goNext"
             >
               下一页
@@ -71,8 +81,25 @@
         </div>
 
         <!-- 容器在 loading 时也要挂载，否则 ref 拿不到 -->
-        <div v-show="engine === 'pdf' && !error" class="pdf-pane" ref="pdfPaneRef">
-          <canvas ref="pdfCanvasRef" class="pdf-canvas" />
+        <div
+          v-show="engine === 'pdf' && !error"
+          class="pdf-pane"
+          :class="{ spread: pdfSpread }"
+          ref="pdfPaneRef"
+        >
+          <div class="pdf-spread" :class="{ cover: pdfCoverSpread }">
+            <canvas
+              v-show="!pdfSpread || pdfLeftVisible"
+              ref="pdfCanvasLeftRef"
+              class="pdf-canvas"
+              :class="{ blank: pdfCoverSpread && !pdfLeftPage }"
+            />
+            <canvas
+              v-show="pdfSpread && pdfRightVisible"
+              ref="pdfCanvasRightRef"
+              class="pdf-canvas"
+            />
+          </div>
         </div>
 
         <div
@@ -128,10 +155,16 @@ const imageUrl = ref('')
 
 const rootRef = ref(null)
 const stageRef = ref(null)
-const pdfCanvasRef = ref(null)
+const pdfCanvasLeftRef = ref(null)
+const pdfCanvasRightRef = ref(null)
 const pdfPaneRef = ref(null)
 const epubHostRef = ref(null)
 const foliateHostRef = ref(null)
+const pdfSpread = ref(localStorage.getItem('sim-reader-pdf-spread') !== '0')
+const pdfLeftVisible = ref(true)
+const pdfRightVisible = ref(false)
+const pdfCoverSpread = ref(false)
+const pdfLeftPage = ref(0)
 
 let pdfDoc = null
 let epubBook = null
@@ -147,6 +180,47 @@ const txtStyle = computed(() => ({
   fontSize: FONT_SIZES[fontStep.value] + 'px',
   lineHeight: '1.85'
 }))
+
+/** 双页时当前对开的左右页码（封面为 封底|封面 = 2|1） */
+function getPdfSpreadPages(anchor) {
+  const total = pageCount.value || 1
+  const a = Math.min(Math.max(1, anchor | 0), total)
+  if (!pdfSpread.value) return { left: a, right: 0 }
+  if (a <= 1) {
+    // 封面跨页：左封底(2) 右封面(1)，铠甲才能合上
+    if (total >= 2) return { left: 2, right: 1 }
+    return { left: 0, right: 1 }
+  }
+  const left = a
+  const right = a + 1
+  return {
+    left,
+    right: right <= total ? right : 0
+  }
+}
+
+const pdfPageLabel = computed(() => {
+  if (engine.value !== 'pdf') {
+    return `${page.value} / ${pageCount.value || '…'}`
+  }
+  if (!pageCount.value) return '…'
+  if (!pdfSpread.value) return `${page.value} / ${pageCount.value}`
+  const { left, right } = getPdfSpreadPages(page.value)
+  if (page.value <= 1 && right === 1 && left === 2) {
+    return `封面 / ${pageCount.value}`
+  }
+  if (!left && right) return `${right} / ${pageCount.value}`
+  if (left && !right) return `${left} / ${pageCount.value}`
+  return `${left}-${right} / ${pageCount.value}`
+})
+
+const atLastPdfSpread = computed(() => {
+  if (engine.value !== 'pdf') return page.value >= pageCount.value
+  if (!pageCount.value) return true
+  if (!pdfSpread.value) return page.value >= pageCount.value
+  if (page.value <= 1) return pageCount.value <= 2
+  return page.value >= pageCount.value || page.value + 1 >= pageCount.value
+})
 
 const txtHtml = computed(() => {
   const raw = txtPages.value[page.value - 1] || ''
@@ -216,6 +290,43 @@ function cycleFont() {
   if (engine.value === 'txt') rebuildTxtPages(lastTxtSource)
 }
 
+/**
+ * 双页锚点：
+ * - 1 = 封面跨页（左2封底 | 右1封面）
+ * - 3,5,7… = 正文对开（3|4、5|6…）
+ */
+function normalizePdfPage(n) {
+  const total = pageCount.value || 1
+  let p = Math.min(Math.max(1, n | 0), total)
+  if (!pdfSpread.value) return p
+  if (p <= 2) return 1
+  if (p % 2 === 0) p -= 1
+  return Math.max(3, p)
+}
+
+function nextPdfAnchor(from) {
+  const total = pageCount.value || 1
+  if (!pdfSpread.value) return Math.min(total, from + 1)
+  if (from <= 1) return total >= 3 ? 3 : 1
+  const next = from + 2
+  return next > total ? from : next
+}
+
+function prevPdfAnchor(from) {
+  if (!pdfSpread.value) return Math.max(1, from - 1)
+  if (from <= 3) return 1
+  return from - 2
+}
+
+async function togglePdfSpread() {
+  pdfSpread.value = !pdfSpread.value
+  localStorage.setItem('sim-reader-pdf-spread', pdfSpread.value ? '1' : '0')
+  page.value = normalizePdfPage(page.value)
+  await nextTick()
+  await renderPdfSpread(page.value)
+  saveProgress()
+}
+
 async function goPrev() {
   if (engine.value === 'epub' && epubRendition) {
     await epubRendition.prev()
@@ -226,8 +337,13 @@ async function goPrev() {
     return
   }
   if (page.value <= 1) return
+  if (engine.value === 'pdf') {
+    page.value = prevPdfAnchor(page.value)
+    await renderPdfSpread(page.value)
+    saveProgress()
+    return
+  }
   page.value -= 1
-  if (engine.value === 'pdf') await renderPdfPage(page.value)
   saveProgress()
 }
 
@@ -240,9 +356,15 @@ async function goNext() {
     await foliateView.next()
     return
   }
+  if (engine.value === 'pdf') {
+    if (atLastPdfSpread.value) return
+    page.value = nextPdfAnchor(page.value)
+    await renderPdfSpread(page.value)
+    saveProgress()
+    return
+  }
   if (pageCount.value && page.value >= pageCount.value) return
   page.value += 1
-  if (engine.value === 'pdf') await renderPdfPage(page.value)
   saveProgress()
 }
 
@@ -253,20 +375,126 @@ async function getPdfjs() {
   return pdfjs
 }
 
-async function renderPdfPage(n) {
-  if (!pdfDoc || !pdfCanvasRef.value) return
-  const pdfPage = await pdfDoc.getPage(n)
+function getPdfViewportSize() {
   const pane = pdfPaneRef.value
-  const maxW = Math.max(320, (pane?.clientWidth || 800) - 48)
-  const maxH = Math.max(320, (pane?.clientHeight || 600) - 48)
-  const base = pdfPage.getViewport({ scale: 1 })
-  const scale = Math.min(2.4, maxW / base.width, maxH / base.height)
-  const viewport = pdfPage.getViewport({ scale })
-  const canvas = pdfCanvasRef.value
+  const stage = stageRef.value
+  const w =
+    pane?.clientWidth ||
+    stage?.clientWidth ||
+    Math.min(window.innerWidth, 1200)
+  const h =
+    pane?.clientHeight ||
+    stage?.clientHeight ||
+    Math.max(320, window.innerHeight - 64)
+  return {
+    availW: Math.max(280, w - 24),
+    availH: Math.max(280, h - 16)
+  }
+}
+
+async function paintPdfPage(pageNo, canvas, scale) {
+  if (!pdfDoc || !canvas || pageNo < 1 || pageNo > pageCount.value) return null
+  const pdfPage = await pdfDoc.getPage(pageNo)
+  const viewport = pdfPage.getViewport({ scale: Math.max(0.35, scale) })
   const ctx = canvas.getContext('2d')
-  canvas.width = Math.round(viewport.width)
-  canvas.height = Math.round(viewport.height)
+  const w = Math.round(viewport.width)
+  const h = Math.round(viewport.height)
+  canvas.width = w
+  canvas.height = h
+  // 用样式锁死显示尺寸，避免被 CSS 再撑破视口
+  canvas.style.width = w + 'px'
+  canvas.style.height = h + 'px'
   await pdfPage.render({ canvasContext: ctx, viewport }).promise
+  return { w, h }
+}
+
+function clearPdfCanvas(canvas) {
+  if (!canvas) return
+  const ctx = canvas.getContext('2d')
+  ctx?.clearRect(0, 0, canvas.width, canvas.height)
+  canvas.width = 0
+  canvas.height = 0
+  canvas.style.width = ''
+  canvas.style.height = ''
+}
+
+async function fitScaleForPages(pageNos, availW, availH, cols) {
+  let maxBaseW = 1
+  let maxBaseH = 1
+  for (const n of pageNos) {
+    if (!n || n < 1 || n > pageCount.value) continue
+    const pdfPage = await pdfDoc.getPage(n)
+    const base = pdfPage.getViewport({ scale: 1 })
+    maxBaseW = Math.max(maxBaseW, base.width)
+    maxBaseH = Math.max(maxBaseH, base.height)
+  }
+  const gap = cols > 1 ? 2 : 0
+  const maxW = Math.max(120, (availW - gap) / cols)
+  const maxH = availH
+  return Math.min(2.2, maxW / maxBaseW, maxH / maxBaseH)
+}
+
+async function renderPdfSpread(anchorPage) {
+  if (!pdfDoc || !pdfCanvasLeftRef.value) return
+  await nextTick()
+  const { availW, availH } = getPdfViewportSize()
+
+  const anchor = normalizePdfPage(anchorPage)
+  page.value = anchor
+
+  // 单页：整页塞进视口
+  if (!pdfSpread.value) {
+    pdfCoverSpread.value = false
+    pdfLeftPage.value = anchor
+    pdfLeftVisible.value = true
+    pdfRightVisible.value = false
+    const scale = await fitScaleForPages([anchor], availW, availH, 1)
+    await paintPdfPage(anchor, pdfCanvasLeftRef.value, scale)
+    clearPdfCanvas(pdfCanvasRightRef.value)
+    return
+  }
+
+  const { left: leftNo, right: rightNo } = getPdfSpreadPages(anchor)
+  pdfCoverSpread.value = anchor <= 1
+  pdfLeftPage.value = leftNo
+  pdfLeftVisible.value = !!leftNo || (!leftNo && !!rightNo)
+  pdfRightVisible.value = !!rightNo
+
+  await nextTick()
+  const scale = await fitScaleForPages(
+    [leftNo, rightNo].filter(Boolean),
+    availW,
+    availH,
+    2
+  )
+
+  if (leftNo) {
+    await paintPdfPage(leftNo, pdfCanvasLeftRef.value, scale)
+  } else if (rightNo && pdfCanvasLeftRef.value) {
+    // 仅右页：左侧留同尺寸空白
+    const painted = await paintPdfPage(rightNo, pdfCanvasRightRef.value, scale)
+    const left = pdfCanvasLeftRef.value
+    if (left && painted) {
+      left.width = painted.w
+      left.height = painted.h
+      left.style.width = painted.w + 'px'
+      left.style.height = painted.h + 'px'
+      const ctx = left.getContext('2d')
+      if (ctx) {
+        ctx.fillStyle = '#f7f4ec'
+        ctx.fillRect(0, 0, left.width, left.height)
+      }
+    }
+    return
+  } else {
+    clearPdfCanvas(pdfCanvasLeftRef.value)
+  }
+
+  if (rightNo && pdfCanvasRightRef.value) {
+    await paintPdfPage(rightNo, pdfCanvasRightRef.value, scale)
+  } else {
+    clearPdfCanvas(pdfCanvasRightRef.value)
+  }
 }
 
 let lastTxtSource = ''
@@ -431,16 +659,15 @@ async function openBook() {
     if (ext === 'pdf') {
       engine.value = 'pdf'
       await nextTick()
-      await waitForRef(() => pdfCanvasRef.value)
+      await waitForRef(() => pdfCanvasLeftRef.value)
       const pdfjs = await getPdfjs()
       const data = await blob.arrayBuffer()
       pdfDoc = await pdfjs.getDocument({ data }).promise
       pageCount.value = pdfDoc.numPages
-      page.value = Math.min(
-        Math.max(1, saved?.page || 1),
-        pageCount.value || 1
+      page.value = normalizePdfPage(
+        Math.min(Math.max(1, saved?.page || 1), pageCount.value || 1)
       )
-      await renderPdfPage(page.value)
+      await renderPdfSpread(page.value)
     } else if (ext === 'epub') {
       engine.value = 'epub'
       await nextTick()
@@ -537,6 +764,15 @@ async function openBook() {
   }
 }
 
+let resizeTimer = 0
+function onReaderResize() {
+  if (!props.open || engine.value !== 'pdf' || !pdfDoc) return
+  if (resizeTimer) window.clearTimeout(resizeTimer)
+  resizeTimer = window.setTimeout(() => {
+    renderPdfSpread(page.value)
+  }, 120)
+}
+
 watch(
   () => [props.open, props.book?.id],
   async ([isOpen]) => {
@@ -545,7 +781,13 @@ watch(
       await openBook()
       await nextTick()
       rootRef.value?.focus?.()
+      // 等 loading 遮罩卸掉后再按真实视口重算一页，避免高度量不准裁切
+      if (engine.value === 'pdf') {
+        requestAnimationFrame(() => renderPdfSpread(page.value))
+      }
+      window.addEventListener('resize', onReaderResize)
     } else if (!isOpen) {
+      window.removeEventListener('resize', onReaderResize)
       document.body.classList.remove('sim-reader-open')
       await destroyEngines()
       engine.value = ''
@@ -555,6 +797,8 @@ watch(
 )
 
 onUnmounted(() => {
+  window.removeEventListener('resize', onReaderResize)
+  if (resizeTimer) window.clearTimeout(resizeTimer)
   document.body.classList.remove('sim-reader-open')
   destroyEngines()
 })
@@ -648,6 +892,11 @@ body.sim-reader-open {
   &.ghost {
     color: #3a3a3c;
   }
+
+  &.on {
+    background: rgba(0, 0, 0, 0.08);
+    font-weight: 600;
+  }
 }
 
 .reader-stage {
@@ -655,8 +904,10 @@ body.sim-reader-open {
   min-height: 0;
   position: relative;
   display: flex;
+  flex-direction: column;
   align-items: stretch;
-  justify-content: center;
+  justify-content: stretch;
+  overflow: hidden;
 }
 
 .reader-status {
@@ -686,22 +937,58 @@ body.sim-reader-open {
 }
 
 .pdf-pane {
-  flex: 1;
-  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: center;
-  padding: 24px 16px 48px;
+  padding: 12px 12px 16px;
+  box-sizing: border-box;
+}
+
+.pdf-spread {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.pdf-pane.spread .pdf-spread {
+  gap: 2px;
+  filter: drop-shadow(0 14px 28px rgba(40, 30, 10, 0.14));
 }
 
 .pdf-canvas {
-  max-width: 100%;
-  height: auto;
+  display: block;
+  flex: 0 0 auto;
+  background: #fff;
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.7) inset,
-    0 18px 40px rgba(40, 30, 10, 0.16);
-  background: #fff;
+    0 14px 28px rgba(40, 30, 10, 0.14);
   border-radius: 2px;
+}
+
+.pdf-pane.spread .pdf-canvas {
+  box-shadow: none;
+}
+
+.pdf-pane.spread .pdf-canvas:first-child {
+  border-radius: 2px 0 0 2px;
+}
+
+.pdf-pane.spread .pdf-canvas:last-child {
+  border-radius: 0 2px 2px 0;
+}
+
+.pdf-pane.spread .pdf-spread.cover .pdf-canvas.blank {
+  background: #f7f4ec;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.04);
 }
 
 .txt-pane {
