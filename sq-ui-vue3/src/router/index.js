@@ -149,6 +149,19 @@ export const constantRoutes = [
         meta: { title: '我的邮票', icon: 'star' }
       }
     ]
+  },
+  {
+    path: '/bookshelf',
+    component: Layout,
+    redirect: '/bookshelf/index',
+    children: [
+      {
+        path: 'index',
+        component: () => import('@/views/bookshelf/index'),
+        name: 'SimBookshelf',
+        meta: { title: '仿真书架', icon: 'bookshelf' }
+      }
+    ]
   }
 ]
 

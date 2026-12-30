@@ -24,7 +24,9 @@ export default defineConfig(({ mode, command }) => {
     },
     // vite 相关配置
     optimizeDeps: {
-      include: ['pinyin-pro', 'qrcode', 'three']
+      include: ['pinyin-pro', 'qrcode', 'three'],
+      // pdfjs 体积大且含 worker，避免进预构建污染 vue chunk
+      exclude: ['pdfjs-dist']
     },
     server: {
       // Windows Hyper-V 会动态排除端口段；当前本机 5144-5243 被占，5173/5177 都会 EACCES
