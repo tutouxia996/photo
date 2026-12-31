@@ -7,77 +7,11 @@
       ref="rootRef"
       @keydown="onKey"
     >
-      <header class="reader-bar">
-        <button type="button" class="bar-btn" title="返回书架" @click="close">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              fill="currentColor"
-              d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"
-            />
-          </svg>
-          <span>书架</span>
-        </button>
-        <div class="bar-title" :title="book?.title || ''">
-          {{ book?.title || '阅读' }}
-        </div>
-        <div class="bar-right">
-          <template v-if="engine === 'pdf' || engine === 'txt'">
-            <button
-              v-if="engine === 'pdf'"
-              type="button"
-              class="bar-btn ghost"
-              :class="{ on: pdfSpread }"
-              title="左右双页 / 单页"
-              @click="togglePdfSpread"
-            >
-              {{ pdfSpread ? '双页' : '单页' }}
-            </button>
-            <button
-              type="button"
-              class="bar-btn ghost"
-              :disabled="page <= 1 || loading"
-              @click="goPrev"
-            >
-              上一页
-            </button>
-            <span class="bar-page">{{ pdfPageLabel }}</span>
-            <button
-              type="button"
-              class="bar-btn ghost"
-              :disabled="atLastPdfSpread || loading"
-              @click="goNext"
-            >
-              下一页
-            </button>
-          </template>
-          <template v-else-if="engine === 'epub' || engine === 'foliate'">
-            <button type="button" class="bar-btn ghost" :disabled="loading" @click="goPrev">
-              上一页
-            </button>
-            <span v-if="engine === 'foliate' && pageCount" class="bar-page">
-              {{ Math.min(100, Math.round((page / pageCount) * 100)) }}%
-            </span>
-            <button type="button" class="bar-btn ghost" :disabled="loading" @click="goNext">
-              下一页
-            </button>
-          </template>
-          <button
-            v-if="engine === 'txt'"
-            type="button"
-            class="bar-btn ghost"
-            title="字号"
-            @click="cycleFont"
-          >
-            A{{ fontStep }}
-          </button>
-        </div>
-      </header>
-
       <div class="reader-stage" ref="stageRef">
         <div v-if="loading" class="reader-status overlay">正在打开…</div>
         <div v-else-if="error" class="reader-status err">
           <p>{{ error }}</p>
-          <button type="button" class="bar-btn" @click="close">返回</button>
+          <button type="button" class="corner-btn solid" @click="close">返回书架</button>
         </div>
 
         <!-- 容器在 loading 时也要挂载，否则 ref 拿不到 -->
@@ -87,12 +21,21 @@
           :class="{ spread: pdfSpread }"
           ref="pdfPaneRef"
         >
-          <div class="pdf-spread" :class="{ cover: pdfCoverSpread }">
+          <div
+            class="pdf-spread"
+            :class="{ cover: pdfCoverSpread }"
+            ref="pdfSpreadRef"
+          >
             <canvas
               v-show="!pdfSpread || pdfLeftVisible"
               ref="pdfCanvasLeftRef"
               class="pdf-canvas"
               :class="{ blank: pdfCoverSpread && !pdfLeftPage }"
+            />
+            <div
+              v-if="pdfSpread && pdfRightVisible"
+              class="book-spine"
+              aria-hidden="true"
             />
             <canvas
               v-show="pdfSpread && pdfRightVisible"
@@ -109,26 +52,100 @@
           v-html="txtHtml"
         />
 
-        <div v-show="engine === 'epub' && !error" class="epub-pane" ref="epubHostRef" />
-
-        <div v-show="engine === 'foliate' && !error" class="foliate-pane" ref="foliateHostRef" />
+        <div v-show="engine === 'foliate' && !error" class="foliate-pane">
+          <div class="book-spine" aria-hidden="true" />
+          <div class="foliate-host" ref="foliateHostRef" />
+        </div>
 
         <div v-show="engine === 'image' && !error" class="img-pane">
           <img v-if="imageUrl" :src="imageUrl" :alt="book?.title || ''" />
         </div>
       </div>
 
+      <!-- 左上角：悬停显示返回 -->
+      <div class="hover-zone top-left">
+        <button type="button" class="corner-btn" title="返回书架（Esc）" @click="close">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"
+            />
+          </svg>
+          <span>书架</span>
+        </button>
+        <button
+          v-if="engine === 'pdf'"
+          type="button"
+          class="corner-btn"
+          :class="{ on: pdfSpread }"
+          title="左右双页 / 单页"
+          @click="togglePdfSpread"
+        >
+          {{ pdfSpread ? '双页' : '单页' }}
+        </button>
+        <button
+          v-if="engine === 'txt'"
+          type="button"
+          class="corner-btn"
+          title="字号"
+          @click="cycleFont"
+        >
+          A{{ fontStep }}
+        </button>
+      </div>
+
+      <!-- 底部左右：悬停才显示翻页 -->
       <div
         v-if="
           !loading &&
           !error &&
-          (engine === 'pdf' || engine === 'txt' || engine === 'epub' || engine === 'foliate')
+          (engine === 'pdf' || engine === 'txt' || engine === 'foliate')
         "
-        class="tap-zones"
-        aria-hidden="true"
+        class="hover-zone bottom-left"
       >
-        <button type="button" class="tap-zone left" @click="goPrev" />
-        <button type="button" class="tap-zone right" @click="goNext" />
+        <button
+          type="button"
+          class="corner-btn page"
+          :disabled="prevDisabled"
+          title="上一页"
+          @click="goPrev"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"
+            />
+          </svg>
+          <span>上一页</span>
+        </button>
+      </div>
+      <div
+        v-if="
+          !loading &&
+          !error &&
+          (engine === 'pdf' || engine === 'txt' || engine === 'foliate')
+        "
+        class="hover-zone bottom-right"
+      >
+        <button
+          type="button"
+          class="corner-btn page"
+          :disabled="nextDisabled"
+          title="下一页"
+          @click="goNext"
+        >
+          <span>下一页</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M8.59 16.59L10 18l6-6-6-6-1.41 1.41L13.17 12z"
+            />
+          </svg>
+        </button>
+      </div>
+
+      <div v-if="!loading && !error && pageLabelText" class="page-chip">
+        {{ pageLabelText }}
       </div>
     </div>
   </Teleport>
@@ -158,7 +175,7 @@ const stageRef = ref(null)
 const pdfCanvasLeftRef = ref(null)
 const pdfCanvasRightRef = ref(null)
 const pdfPaneRef = ref(null)
-const epubHostRef = ref(null)
+const pdfSpreadRef = ref(null)
 const foliateHostRef = ref(null)
 const pdfSpread = ref(localStorage.getItem('sim-reader-pdf-spread') !== '0')
 const pdfLeftVisible = ref(true)
@@ -167,8 +184,6 @@ const pdfCoverSpread = ref(false)
 const pdfLeftPage = ref(0)
 
 let pdfDoc = null
-let epubBook = null
-let epubRendition = null
 let foliateView = null
 let objectUrl = ''
 let progressKey = ''
@@ -212,6 +227,30 @@ const pdfPageLabel = computed(() => {
   if (!left && right) return `${right} / ${pageCount.value}`
   if (left && !right) return `${left} / ${pageCount.value}`
   return `${left}-${right} / ${pageCount.value}`
+})
+
+const foliatePageLabel = ref('')
+
+const pageLabelText = computed(() => {
+  if (loading.value || error.value) return ''
+  if (engine.value === 'pdf' || engine.value === 'txt') return pdfPageLabel.value
+  if (engine.value === 'foliate') {
+    if (foliatePageLabel.value) return foliatePageLabel.value
+    if (pageCount.value) return `${page.value} / ${pageCount.value}`
+  }
+  return ''
+})
+
+const prevDisabled = computed(() => {
+  if (loading.value) return true
+  if (engine.value === 'foliate') return false
+  return page.value <= 1
+})
+
+const nextDisabled = computed(() => {
+  if (loading.value) return true
+  if (engine.value === 'foliate') return false
+  return atLastPdfSpread.value
 })
 
 const atLastPdfSpread = computed(() => {
@@ -259,14 +298,11 @@ function saveProgress() {
   const payload = {
     engine: engine.value,
     page: page.value,
-    epubCfi: lastEpubCfi || undefined,
     foliateCfi: lastFoliateCfi || undefined,
     updatedAt: Date.now()
   }
   localStorage.setItem(progressStorageKey(props.book.id), JSON.stringify(payload))
 }
-
-let lastEpubCfi = ''
 
 function onKey(e) {
   if (!props.open) return
@@ -328,10 +364,6 @@ async function togglePdfSpread() {
 }
 
 async function goPrev() {
-  if (engine.value === 'epub' && epubRendition) {
-    await epubRendition.prev()
-    return
-  }
   if (engine.value === 'foliate' && foliateView) {
     await foliateView.prev()
     return
@@ -348,10 +380,6 @@ async function goPrev() {
 }
 
 async function goNext() {
-  if (engine.value === 'epub' && epubRendition) {
-    await epubRendition.next()
-    return
-  }
   if (engine.value === 'foliate' && foliateView) {
     await foliateView.next()
     return
@@ -375,37 +403,58 @@ async function getPdfjs() {
   return pdfjs
 }
 
+const PDF_CANVAS_MAX = 8192
+
 function getPdfViewportSize() {
+  const vv = window.visualViewport
   const pane = pdfPaneRef.value
-  const stage = stageRef.value
-  const w =
-    pane?.clientWidth ||
-    stage?.clientWidth ||
-    Math.min(window.innerWidth, 1200)
-  const h =
-    pane?.clientHeight ||
-    stage?.clientHeight ||
-    Math.max(320, window.innerHeight - 64)
+  const pr = pane?.getBoundingClientRect?.()
+  const vw = Math.floor(vv?.width || window.innerWidth)
+  const vh = Math.floor(vv?.height || window.innerHeight)
+  const w = Math.min(vw, Math.floor(pr?.width || vw))
+  const h = Math.min(vh, Math.floor(pr?.height || vh))
+  // 轻微内边距，保证整页可见又不至于缩得过小
   return {
-    availW: Math.max(280, w - 24),
-    availH: Math.max(280, h - 16)
+    availW: Math.max(240, w - 4),
+    availH: Math.max(240, h - 4)
   }
 }
 
-async function paintPdfPage(pageNo, canvas, scale) {
+async function getPageBaseSize(pageNo) {
+  const pdfPage = await pdfDoc.getPage(pageNo)
+  const base = pdfPage.getViewport({
+    scale: 1,
+    rotation: pdfPage.rotate || 0
+  })
+  return { page: pdfPage, w: base.width, h: base.height, rotate: pdfPage.rotate || 0 }
+}
+
+async function paintPdfPageToSize(pageNo, canvas, cssW, cssH) {
   if (!pdfDoc || !canvas || pageNo < 1 || pageNo > pageCount.value) return null
   const pdfPage = await pdfDoc.getPage(pageNo)
-  const viewport = pdfPage.getViewport({ scale: Math.max(0.35, scale) })
+  const dpr = Math.min(2, window.devicePixelRatio || 1)
+  let bw = Math.max(1, Math.round(cssW * dpr))
+  let bh = Math.max(1, Math.round(cssH * dpr))
+  // 超大页避免 canvas 被浏览器裁切（个别扫描 PDF 尺寸异常）
+  const cap = Math.max(bw / PDF_CANVAS_MAX, bh / PDF_CANVAS_MAX, 1)
+  if (cap > 1) {
+    bw = Math.floor(bw / cap)
+    bh = Math.floor(bh / cap)
+  }
+  const base = pdfPage.getViewport({ scale: 1, rotation: pdfPage.rotate || 0 })
+  const scale = Math.min(bw / base.width, bh / base.height)
+  const viewport = pdfPage.getViewport({
+    scale,
+    rotation: pdfPage.rotate || 0
+  })
   const ctx = canvas.getContext('2d')
-  const w = Math.round(viewport.width)
-  const h = Math.round(viewport.height)
-  canvas.width = w
-  canvas.height = h
-  // 用样式锁死显示尺寸，避免被 CSS 再撑破视口
-  canvas.style.width = w + 'px'
-  canvas.style.height = h + 'px'
+  canvas.width = Math.round(viewport.width)
+  canvas.height = Math.round(viewport.height)
+  canvas.style.width = Math.round(cssW) + 'px'
+  canvas.style.height = Math.round(cssH) + 'px'
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
   await pdfPage.render({ canvasContext: ctx, viewport }).promise
-  return { w, h }
+  return { w: Math.round(cssW), h: Math.round(cssH) }
 }
 
 function clearPdfCanvas(canvas) {
@@ -418,39 +467,76 @@ function clearPdfCanvas(canvas) {
   canvas.style.height = ''
 }
 
-async function fitScaleForPages(pageNos, availW, availH, cols) {
-  let maxBaseW = 1
-  let maxBaseH = 1
+function applySpreadTransform(totalW, totalH) {
+  const spread = pdfSpreadRef.value
+  if (!spread) return
+  const { availW, availH } = getPdfViewportSize()
+  const fit = Math.min(
+    availW / Math.max(1, totalW),
+    availH / Math.max(1, totalH),
+    1
+  )
+  spread.style.transformOrigin = 'center center'
+  // 仅当取整略超出时再收一点，保证内容完整可见
+  spread.style.transform = fit < 0.998 ? `scale(${fit})` : 'none'
+}
+
+async function layoutPdfPages(pageNos) {
+  const { availW, availH } = getPdfViewportSize()
+  const cols = Math.max(1, pageNos.filter(Boolean).length)
+  const infos = []
   for (const n of pageNos) {
-    if (!n || n < 1 || n > pageCount.value) continue
-    const pdfPage = await pdfDoc.getPage(n)
-    const base = pdfPage.getViewport({ scale: 1 })
-    maxBaseW = Math.max(maxBaseW, base.width)
-    maxBaseH = Math.max(maxBaseH, base.height)
+    if (!n) {
+      infos.push(null)
+      continue
+    }
+    infos.push(await getPageBaseSize(n))
   }
-  const gap = cols > 1 ? 2 : 0
-  const maxW = Math.max(120, (availW - gap) / cols)
-  const maxH = availH
-  return Math.min(2.2, maxW / maxBaseW, maxH / maxBaseH)
+  const valid = infos.filter(Boolean)
+  const maxBaseW = Math.max(1, ...valid.map((i) => i.w))
+  const maxBaseH = Math.max(1, ...valid.map((i) => i.h))
+  // 等比缩放到视口内完整可见（contain）
+  const scale = Math.min(
+    availW / Math.max(1, maxBaseW * cols),
+    availH / Math.max(1, maxBaseH)
+  )
+  return infos.map((info) =>
+    info
+      ? {
+          cssW: Math.max(1, info.w * scale),
+          cssH: Math.max(1, info.h * scale)
+        }
+      : null
+  )
 }
 
 async function renderPdfSpread(anchorPage) {
   if (!pdfDoc || !pdfCanvasLeftRef.value) return
   await nextTick()
-  const { availW, availH } = getPdfViewportSize()
 
   const anchor = normalizePdfPage(anchorPage)
   page.value = anchor
 
-  // 单页：整页塞进视口
+  if (pdfSpreadRef.value) {
+    pdfSpreadRef.value.style.transform = 'none'
+    pdfSpreadRef.value.style.transformOrigin = 'center center'
+  }
+
+  // 单页
   if (!pdfSpread.value) {
     pdfCoverSpread.value = false
     pdfLeftPage.value = anchor
     pdfLeftVisible.value = true
     pdfRightVisible.value = false
-    const scale = await fitScaleForPages([anchor], availW, availH, 1)
-    await paintPdfPage(anchor, pdfCanvasLeftRef.value, scale)
+    const [layout] = await layoutPdfPages([anchor])
+    await paintPdfPageToSize(
+      anchor,
+      pdfCanvasLeftRef.value,
+      layout.cssW,
+      layout.cssH
+    )
     clearPdfCanvas(pdfCanvasRightRef.value)
+    applySpreadTransform(layout.cssW, layout.cssH)
     return
   }
 
@@ -459,42 +545,55 @@ async function renderPdfSpread(anchorPage) {
   pdfLeftPage.value = leftNo
   pdfLeftVisible.value = !!leftNo || (!leftNo && !!rightNo)
   pdfRightVisible.value = !!rightNo
-
   await nextTick()
-  const scale = await fitScaleForPages(
-    [leftNo, rightNo].filter(Boolean),
-    availW,
-    availH,
-    2
-  )
 
-  if (leftNo) {
-    await paintPdfPage(leftNo, pdfCanvasLeftRef.value, scale)
-  } else if (rightNo && pdfCanvasLeftRef.value) {
-    // 仅右页：左侧留同尺寸空白
-    const painted = await paintPdfPage(rightNo, pdfCanvasRightRef.value, scale)
+  const sized = await layoutPdfPages([leftNo, rightNo])
+  let totalW = 0
+  let totalH = 0
+
+  if (leftNo && sized[0]) {
+    await paintPdfPageToSize(
+      leftNo,
+      pdfCanvasLeftRef.value,
+      sized[0].cssW,
+      sized[0].cssH
+    )
+    pdfCanvasLeftRef.value.style.background = '#fff'
+    totalW += sized[0].cssW
+    totalH = Math.max(totalH, sized[0].cssH)
+  } else if (rightNo && sized[1] && pdfCanvasLeftRef.value) {
+    // 仅右页：左侧同尺寸空白
     const left = pdfCanvasLeftRef.value
-    if (left && painted) {
-      left.width = painted.w
-      left.height = painted.h
-      left.style.width = painted.w + 'px'
-      left.style.height = painted.h + 'px'
-      const ctx = left.getContext('2d')
-      if (ctx) {
-        ctx.fillStyle = '#f7f4ec'
-        ctx.fillRect(0, 0, left.width, left.height)
-      }
-    }
+    clearPdfCanvas(left)
+    left.style.width = sized[1].cssW + 'px'
+    left.style.height = sized[1].cssH + 'px'
+    left.style.background = '#f7f4ec'
+    await paintPdfPageToSize(
+      rightNo,
+      pdfCanvasRightRef.value,
+      sized[1].cssW,
+      sized[1].cssH
+    )
+    applySpreadTransform(sized[1].cssW * 2, sized[1].cssH)
     return
   } else {
     clearPdfCanvas(pdfCanvasLeftRef.value)
   }
 
-  if (rightNo && pdfCanvasRightRef.value) {
-    await paintPdfPage(rightNo, pdfCanvasRightRef.value, scale)
+  if (rightNo && sized[1]) {
+    await paintPdfPageToSize(
+      rightNo,
+      pdfCanvasRightRef.value,
+      sized[1].cssW,
+      sized[1].cssH
+    )
+    totalW += sized[1].cssW
+    totalH = Math.max(totalH, sized[1].cssH)
   } else {
     clearPdfCanvas(pdfCanvasRightRef.value)
   }
+
+  applySpreadTransform(totalW, totalH)
 }
 
 let lastTxtSource = ''
@@ -573,22 +672,6 @@ async function destroyEngines() {
     }
     pdfDoc = null
   }
-  if (epubRendition) {
-    try {
-      epubRendition.destroy()
-    } catch {
-      /* ignore */
-    }
-    epubRendition = null
-  }
-  if (epubBook) {
-    try {
-      epubBook.destroy()
-    } catch {
-      /* ignore */
-    }
-    epubBook = null
-  }
   if (foliateView) {
     try {
       foliateView.close?.()
@@ -601,8 +684,8 @@ async function destroyEngines() {
   revokeObjectUrl()
   imageUrl.value = ''
   txtPages.value = []
-  lastEpubCfi = ''
   lastFoliateCfi = ''
+  foliatePageLabel.value = ''
 }
 
 function waitForRef(getter, tries = 30) {
@@ -668,85 +751,18 @@ async function openBook() {
         Math.min(Math.max(1, saved?.page || 1), pageCount.value || 1)
       )
       await renderPdfSpread(page.value)
-    } else if (ext === 'epub') {
-      engine.value = 'epub'
-      await nextTick()
-      const host = await waitForRef(() => epubHostRef.value)
-      host.innerHTML = ''
-      const ePub = (await import('epubjs')).default
-      const buf = await blob.arrayBuffer()
-      epubBook = ePub(buf)
-      epubRendition = epubBook.renderTo(host, {
-        width: '100%',
-        height: '100%',
-        flow: 'paginated',
-        allowScriptedContent: false
-      })
-      epubRendition.themes.default({
-        body: {
-          'font-family':
-            '"Segoe UI", "PingFang SC", "Microsoft YaHei", serif !important',
-          'line-height': '1.75 !important',
-          color: '#1c1c1e !important',
-          background: 'transparent !important',
-          padding: '0 8% !important'
-        },
-        a: { color: '#3a5a8c !important' }
-      })
-      epubRendition.on('relocated', (loc) => {
-        lastEpubCfi = loc?.start?.cfi || ''
-        if (loc?.start?.displayed) {
-          page.value = loc.start.displayed.page || page.value
-          pageCount.value = loc.start.displayed.total || pageCount.value
-        }
-        saveProgress()
-      })
-      if (saved?.epubCfi) {
-        await epubRendition.display(saved.epubCfi)
-      } else {
-        await epubRendition.display()
-      }
     } else if (ext === 'txt' || ext === 'rtf') {
       engine.value = 'txt'
       let text = await decodeTextBlob(blob)
       if (ext === 'rtf') text = stripRtf(text)
       rebuildTxtPages(text)
       page.value = Math.min(Math.max(1, saved?.page || 1), pageCount.value || 1)
-    } else if (['mobi', 'azw', 'azw3', 'fb2'].includes(ext)) {
+    } else if (['epub', 'mobi', 'azw', 'azw3', 'fb2'].includes(ext)) {
+      // 与 Koodo 同类思路：不用 epubjs 硬分页，改用专用分栏引擎（foliate），
+      // 栏宽按容器精确计算，并覆盖掌阅书的百分比顶距，避免正文被裁切。
       engine.value = 'foliate'
       await nextTick()
-      const host = await waitForRef(() => foliateHostRef.value)
-      host.innerHTML = ''
-      await import('foliate-js/view.js')
-      const view = document.createElement('foliate-view')
-      view.style.cssText = 'display:block;width:100%;height:100%;'
-      host.appendChild(view)
-      foliateView = view
-      view.addEventListener('relocate', (e) => {
-        const loc = e.detail || {}
-        lastFoliateCfi = loc.cfi || ''
-        if (loc.location?.total) {
-          page.value = Math.max(1, (loc.location.current || 0) + 1)
-          pageCount.value = loc.location.total
-        } else if (loc.section?.total) {
-          page.value = Math.max(1, (loc.section.current || 0) + 1)
-          pageCount.value = loc.section.total
-        } else if (typeof loc.fraction === 'number') {
-          page.value = Math.max(1, Math.round(loc.fraction * 1000))
-          pageCount.value = 1000
-        }
-        saveProgress()
-      })
-      const file = new File(
-        [blob],
-        book.fileName || `book.${ext}`,
-        { type: blob.type || 'application/octet-stream' }
-      )
-      await view.open(file)
-      await view.init({
-        lastLocation: saved?.foliateCfi || undefined,
-        showTextStart: !saved?.foliateCfi
-      })
+      await openWithFoliate(blob, book, saved, ext)
     } else if (imageExts.has(ext)) {
       engine.value = 'image'
       objectUrl = URL.createObjectURL(blob)
@@ -764,12 +780,166 @@ async function openBook() {
   }
 }
 
+/** 掌阅类 EPUB 的百分比顶距 / overflow:hidden 会在分栏里裁掉正文 */
+const FOLIATE_LAYOUT_FIX_CSS = `
+  .h5_mainbody, .read_main {
+    overflow: visible !important;
+    height: auto !important;
+    max-height: none !important;
+  }
+  h1, h2, h3, h4, h5, h6,
+  .text-title-1, .text-title-1-c, .text-title-1-ca, .text-title-1-r,
+  .text-title-1-c1, .text-title-1-c2, .text-title-1-c3, .text-title-1-c00,
+  .text-title-3, .text-title-3-c, .text-title-4,
+  .preface-text, p.preface-text, p.preface-text-margin {
+    margin-top: 0.55em !important;
+    padding-top: 0 !important;
+  }
+  h1.text-title-1, h1.text-title-1-c, h1.text-title-1-r {
+    margin: 0.35em 0 0.75em 0 !important;
+  }
+  .h5_mainbody > :first-child,
+  .read_main > :first-child {
+    margin-top: 0.15em !important;
+  }
+  .read_rule_tit24 .text-title-1,
+  .read_rule_cover2 .preface-text,
+  .read_rule_cover8 .text-title-1 {
+    padding-top: 0 !important;
+    margin-top: 0.35em !important;
+  }
+  img, svg, video {
+    max-width: 100% !important;
+    height: auto !important;
+  }
+`
+
+function applyFoliateLayoutFix(doc) {
+  if (!doc?.head) return
+  if (!doc.getElementById('sim-foliate-layout-fix')) {
+    const style = doc.createElement('style')
+    style.id = 'sim-foliate-layout-fix'
+    style.textContent = FOLIATE_LAYOUT_FIX_CSS
+    doc.head.appendChild(style)
+  }
+  doc.querySelectorAll('[style]').forEach((el) => {
+    const mt = el.style.marginTop || ''
+    const pt = el.style.paddingTop || ''
+    if (mt.includes('%') || (mt.endsWith('px') && parseFloat(mt) > 48)) {
+      el.style.setProperty('margin-top', '0.55em', 'important')
+    }
+    if (pt.includes('%') || (pt.endsWith('px') && parseFloat(pt) > 48)) {
+      el.style.setProperty('padding-top', '0', 'important')
+    }
+  })
+}
+
+/** 打开前改写章节 CSS/HTML，去掉百分比顶距（比事后注入更稳） */
+function rewriteBookLayoutSource(raw) {
+  if (typeof raw !== 'string' || !raw) return raw
+  return raw
+    .replace(/margin-top\s*:\s*\d+(\.\d+)?%/gi, 'margin-top:0.55em')
+    .replace(/margin-bottom\s*:\s*\d+(\.\d+)?%/gi, 'margin-bottom:0.8em')
+    .replace(/padding-top\s*:\s*\d+(\.\d+)?%/gi, 'padding-top:0')
+    .replace(/padding-top\s*:\s*\d+(\.\d+)?px/gi, (m) => {
+      const n = parseFloat(m.match(/[\d.]+/)?.[0] || '0')
+      return n > 48 ? 'padding-top:0' : m
+    })
+    .replace(/margin\s*:\s*\d+(\.\d+)?%\s+/gi, 'margin:0.35em ')
+    .replace(/\.h5_mainbody\s*\{\s*overflow\s*:\s*hidden/gi, '.h5_mainbody{overflow:visible')
+}
+
+async function openWithFoliate(blob, book, saved, ext) {
+  const host = await waitForRef(() => foliateHostRef.value)
+  host.innerHTML = ''
+  await import('foliate-js/view.js')
+  const view = document.createElement('foliate-view')
+  view.style.cssText = 'display:block;width:100%;height:100%;'
+  host.appendChild(view)
+  foliateView = view
+
+  view.addEventListener('load', (e) => {
+    try {
+      applyFoliateLayoutFix(e.detail?.doc)
+      // 改样式后强制重算分栏，避免仍按旧高度裁切
+      view.renderer?.render?.()
+    } catch (err) {
+      console.warn('foliate layout fix failed', err)
+    }
+  })
+  view.addEventListener('relocate', (e) => {
+    const loc = e.detail || {}
+    lastFoliateCfi = loc.cfi || ''
+
+    // 优先用 EPUB 自带页码表；否则用 foliate 估算位置（按字数），再退回章节进度
+    if (loc.pageItem?.label) {
+      const label = String(loc.pageItem.label)
+      const totalHint = loc.location?.total
+      page.value = Math.max(1, parseInt(label, 10) || (loc.location?.current || 0) + 1)
+      pageCount.value = totalHint || pageCount.value || page.value
+      foliatePageLabel.value = totalHint
+        ? `${label} / ${totalHint}`
+        : `第 ${label} 页`
+    } else if (loc.location?.total) {
+      const cur = Math.max(1, (loc.location.current || 0) + 1)
+      const total = Math.max(cur, loc.location.total || 1)
+      page.value = cur
+      pageCount.value = total
+      foliatePageLabel.value = `${cur} / ${total}`
+    } else if (loc.section?.total) {
+      page.value = Math.max(1, (loc.section.current || 0) + 1)
+      pageCount.value = loc.section.total
+      foliatePageLabel.value = `${page.value} / ${pageCount.value}`
+    } else if (typeof loc.fraction === 'number') {
+      page.value = Math.max(1, Math.round(loc.fraction * 1000))
+      pageCount.value = 1000
+      foliatePageLabel.value = `${Math.min(100, Math.round(loc.fraction * 100))}%`
+    }
+    saveProgress()
+  })
+
+  const file = new File([blob], book.fileName || `book.${ext}`, {
+    type: blob.type || 'application/octet-stream'
+  })
+  await view.open(file)
+
+  // 在首章加载前挂上源码改写（类似 Koodo 注入默认样式覆盖原书版式）
+  view.book?.transformTarget?.addEventListener('data', ({ detail }) => {
+    const t = detail?.type || ''
+    if (
+      t.includes('css') ||
+      t.includes('html') ||
+      t.includes('xml') ||
+      t.includes('xhtml')
+    ) {
+      detail.data = Promise.resolve(detail.data).then(rewriteBookLayoutSource)
+    }
+  })
+
+  // 缩小页边、拉满栏高，双栏铺满视口（对齐 Koodo double 模式的目标）
+  const renderer = view.renderer
+  if (renderer) {
+    renderer.setAttribute('flow', 'paginated')
+    renderer.setAttribute('margin', '16px')
+    renderer.setAttribute('gap', '5%')
+    renderer.setAttribute('max-column-count', '2')
+    renderer.setAttribute('max-inline-size', '920px')
+    renderer.setAttribute('max-block-size', '2400px')
+  }
+
+  const lastLocation = saved?.foliateCfi || undefined
+  await view.init({
+    lastLocation,
+    showTextStart: !lastLocation
+  })
+}
+
 let resizeTimer = 0
 function onReaderResize() {
-  if (!props.open || engine.value !== 'pdf' || !pdfDoc) return
+  if (!props.open) return
   if (resizeTimer) window.clearTimeout(resizeTimer)
   resizeTimer = window.setTimeout(() => {
-    renderPdfSpread(page.value)
+    if (engine.value === 'pdf' && pdfDoc) renderPdfSpread(page.value)
   }, 120)
 }
 
@@ -817,86 +987,9 @@ body.sim-reader-open {
   z-index: 4100;
   display: flex;
   flex-direction: column;
-  background:
-    radial-gradient(1200px 600px at 50% -10%, #fffef8 0%, transparent 55%),
-    linear-gradient(180deg, #f3f1ea 0%, #ebe7dc 100%);
+  background: #fff;
   color: #1c1c1e;
   outline: none;
-}
-
-.reader-bar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 16px;
-  background: rgba(255, 255, 255, 0.72);
-  backdrop-filter: blur(10px);
-  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
-  z-index: 2;
-}
-
-.bar-title {
-  flex: 1;
-  min-width: 0;
-  text-align: center;
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.bar-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.bar-page {
-  font-size: 12px;
-  color: #6e6e73;
-  min-width: 64px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-
-.bar-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 0;
-  background: transparent;
-  color: #1c1c1e;
-  font-size: 13px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  cursor: pointer;
-
-  svg {
-    width: 20px;
-    height: 20px;
-  }
-
-  &:hover {
-    background: rgba(0, 0, 0, 0.06);
-  }
-
-  &:disabled {
-    opacity: 0.35;
-    cursor: default;
-  }
-
-  &.ghost {
-    color: #3a3a3c;
-  }
-
-  &.on {
-    background: rgba(0, 0, 0, 0.08);
-    font-weight: 600;
-  }
 }
 
 .reader-stage {
@@ -908,6 +1001,128 @@ body.sim-reader-open {
   align-items: stretch;
   justify-content: stretch;
   overflow: hidden;
+}
+
+.hover-zone {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px;
+  pointer-events: auto;
+
+  .corner-btn {
+    opacity: 0;
+    transform: translateY(6px);
+    pointer-events: none;
+    transition:
+      opacity 0.18s ease,
+      transform 0.18s ease,
+      background 0.15s ease;
+  }
+
+  &:hover .corner-btn,
+  &:focus-within .corner-btn {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+
+  &.top-left {
+    top: 0;
+    left: 0;
+    min-width: 140px;
+    min-height: 72px;
+    align-items: flex-start;
+  }
+
+  &.bottom-left {
+    left: 0;
+    bottom: 0;
+    min-width: 28%;
+    min-height: 88px;
+    justify-content: flex-start;
+    align-items: flex-end;
+  }
+
+  &.bottom-right {
+    right: 0;
+    bottom: 0;
+    min-width: 28%;
+    min-height: 88px;
+    justify-content: flex-end;
+    align-items: flex-end;
+  }
+}
+
+.corner-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.88);
+  color: #1c1c1e;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(40, 30, 10, 0.14);
+  backdrop-filter: blur(8px);
+
+  svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  &:hover:not(:disabled) {
+    background: #fff;
+  }
+
+  &:disabled {
+    opacity: 0.35 !important;
+    cursor: default;
+  }
+
+  &.on {
+    background: #111;
+    color: #fff;
+  }
+
+  &.solid {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+
+  &.page {
+    min-width: 96px;
+    justify-content: center;
+  }
+}
+
+.page-chip {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 4;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(28, 28, 30, 0.52);
+  color: rgba(255, 255, 255, 0.95);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  opacity: 0.72;
+  transition: opacity 0.2s ease;
+}
+
+.reader-root:hover .page-chip {
+  opacity: 1;
 }
 
 .reader-status {
@@ -937,31 +1152,34 @@ body.sim-reader-open {
 }
 
 .pdf-pane {
-  flex: 1 1 auto;
-  min-height: 0;
+  position: absolute;
+  inset: 0;
   width: 100%;
+  height: 100%;
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 12px 12px 16px;
+  padding: 0;
   box-sizing: border-box;
 }
 
 .pdf-spread {
+  position: relative;
   display: flex;
   flex-direction: row;
   flex-wrap: nowrap;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
   gap: 0;
-  max-width: 100%;
-  max-height: 100%;
+  margin: 0 auto;
+  transform-origin: center center;
+  will-change: transform;
 }
 
 .pdf-pane.spread .pdf-spread {
-  gap: 2px;
-  filter: drop-shadow(0 14px 28px rgba(40, 30, 10, 0.14));
+  gap: 0;
+  box-shadow: 0 10px 28px rgba(40, 30, 10, 0.12);
 }
 
 .pdf-canvas {
@@ -970,7 +1188,7 @@ body.sim-reader-open {
   background: #fff;
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.7) inset,
-    0 14px 28px rgba(40, 30, 10, 0.14);
+    0 10px 24px rgba(40, 30, 10, 0.12);
   border-radius: 2px;
 }
 
@@ -1008,23 +1226,65 @@ body.sim-reader-open {
   }
 }
 
-.epub-pane,
 .foliate-pane {
-  flex: 1;
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  min-height: 0;
+  overflow: hidden;
+  background: #fff;
+
+  .foliate-host {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  :deep(foliate-view) {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
 
   :deep(iframe) {
     border: 0 !important;
   }
 }
 
-.foliate-pane {
-  :deep(foliate-view) {
-    width: 100%;
-    height: 100%;
-  }
+/* 对开书脊：贴合中缝的细线阴影，不撑开页间距 */
+.book-spine {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  z-index: 4;
+  width: 28px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0) 0%,
+      rgba(120, 120, 120, 0.06) 22%,
+      rgba(90, 90, 90, 0.14) 40%,
+      rgba(70, 70, 70, 0.28) 48.2%,
+      rgba(45, 45, 45, 0.65) 50%,
+      rgba(70, 70, 70, 0.24) 51.8%,
+      rgba(90, 90, 90, 0.12) 60%,
+      rgba(120, 120, 120, 0.05) 78%,
+      rgba(255, 255, 255, 0) 100%
+    );
+}
+
+.pdf-spread > .book-spine {
+  align-self: stretch;
+  height: auto;
+}
+
+.foliate-pane > .book-spine {
+  width: 28px;
+  opacity: 0.9;
 }
 
 .img-pane {
@@ -1037,42 +1297,20 @@ body.sim-reader-open {
 
   img {
     max-width: min(960px, 100%);
-    max-height: calc(100vh - 120px);
+    max-height: calc(100vh - 48px);
     object-fit: contain;
     box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
   }
 }
 
-.tap-zones {
-  position: absolute;
-  inset: 52px 0 0;
-  display: flex;
-  pointer-events: none;
-  z-index: 1;
-}
-
-.tap-zone {
-  flex: 1;
-  border: 0;
-  background: transparent;
-  pointer-events: auto;
-  cursor: pointer;
-
-  &.left {
-    max-width: 22%;
-  }
-  &.right {
-    margin-left: auto;
-    max-width: 22%;
-  }
-}
-
 @media (max-width: 720px) {
-  .bar-title {
-    font-size: 13px;
-  }
   .txt-pane {
     padding: 20px 16px 56px;
+  }
+
+  .hover-zone.bottom-left,
+  .hover-zone.bottom-right {
+    min-width: 42%;
   }
 }
 </style>

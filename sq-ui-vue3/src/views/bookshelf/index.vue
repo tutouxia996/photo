@@ -303,7 +303,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   IMPORT_ACCEPT,
@@ -823,9 +823,14 @@ function onRowLeave() {
   }, 160)
 }
 
+function onShowcaseResize() {
+  measureShowcasePerRow()
+}
+
 onMounted(async () => {
   // 避免布局 overflow:hidden 裁切书上方摆放气泡
   document.querySelector('.app-main')?.classList.add('shelf-overflow')
+  window.addEventListener('resize', onShowcaseResize)
   try {
     // 一次性清空历史书籍与摆放缓存（资源目录已清空）
     if (!localStorage.getItem(DATA_WIPE_KEY)) {
@@ -871,11 +876,14 @@ onMounted(async () => {
   } catch (e) {
     console.warn('load local books failed', e)
   }
+  await nextTick()
+  measureShowcasePerRow()
 })
 
 onUnmounted(() => {
   if (leaveTimer) clearTimeout(leaveTimer)
   cancelLongPress()
+  window.removeEventListener('resize', onShowcaseResize)
   document.querySelector('.app-main')?.classList.remove('shelf-overflow')
 })
 
@@ -884,6 +892,9 @@ function setMode(next) {
   localStorage.setItem('sim-shelf-mode', next)
   activeId.value = null
   menuId.value = null
+  if (next === 'showcase') {
+    nextTick(() => measureShowcasePerRow())
+  }
 }
 
 function coverUrl(book) {
@@ -1037,8 +1048,21 @@ function coverCssVars(book) {
   }
 }
 
+/** 展陈每排本数：按货架可用宽度估算，避免写死 6 本导致明明空着也掉到下一层 */
+const showcasePerRow = ref(8)
+
+function measureShowcasePerRow() {
+  const scene = document.querySelector('.shelf-scene.showcase')
+  if (!scene) return
+  const w = scene.clientWidth || 0
+  if (w < 200) return
+  // 封面约 110~150 宽 + gap 16；按偏瘦估算尽量多排，仍留一点余量
+  const slot = 126 + 16
+  showcasePerRow.value = Math.max(4, Math.floor((w - 8) / slot))
+}
+
 const showcaseRows = computed(() => {
-  const n = 6
+  const n = Math.max(1, showcasePerRow.value)
   const rows = []
   const list = books.value
   for (let i = 0; i < list.length; i += n) rows.push(list.slice(i, i + n))
