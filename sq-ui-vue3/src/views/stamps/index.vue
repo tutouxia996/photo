@@ -793,10 +793,8 @@ async function onBatchRemove() {
 .stamps-page {
   min-height: calc(100vh - 84px);
   padding: 20px 22px 40px;
-  background:
-    radial-gradient(1100px 420px at 10% -8%, rgba(176, 120, 72, 0.12), transparent 58%),
-    linear-gradient(180deg, #f3eee6 0%, #ebe4d8 100%);
-  color: #2c241c;
+  background: #fff;
+  color: #303133;
 }
 .stamps-header {
   display: flex;
@@ -808,14 +806,14 @@ async function onBatchRemove() {
 }
 .stamps-title {
   margin: 0;
-  font-family: "Source Han Serif SC", "Noto Serif SC", "Songti SC", Georgia, serif;
-  font-size: 28px;
-  font-weight: 700;
+  font-size: 22px;
+  font-weight: 600;
+  color: #303133;
 }
 .stamps-lead {
   margin: 8px 0 0;
   font-size: 14px;
-  color: rgba(44, 36, 28, 0.62);
+  color: #909399;
 }
 .header-actions {
   display: flex;
@@ -835,8 +833,8 @@ async function onBatchRemove() {
   margin: -6px 0 14px;
   padding: 10px 14px;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.55);
-  border: 1px solid rgba(90, 68, 48, 0.12);
+  background: #f5f7fa;
+  border: 1px solid #ebeef5;
 }
 .stamps-body {
   min-height: 240px;
@@ -844,7 +842,7 @@ async function onBatchRemove() {
 .stamps-empty {
   padding: 72px 16px;
   text-align: center;
-  color: rgba(44, 36, 28, 0.55);
+  color: #909399;
   p {
     margin: 0;
   }
@@ -871,7 +869,7 @@ async function onBatchRemove() {
     transform: translateY(-3px);
   }
   &.is-selected .stamp-frame img {
-    outline: 2px solid #c45c26;
+    outline: 2px solid var(--el-color-primary, #409eff);
     outline-offset: 2px;
   }
   &.is-select-mode:hover .stamp-frame {
@@ -889,8 +887,8 @@ async function onBatchRemove() {
   align-items: center;
   justify-content: center;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 2px 8px rgba(40, 28, 16, 0.12);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 .stamp-frame {
   /* 只展示抠好的票面，不要底板/边框/棋盘衬底 */
@@ -922,13 +920,14 @@ async function onBatchRemove() {
   margin-top: 8px;
   .name {
     font-size: 13px;
+    color: #303133;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .meta {
     font-size: 12px;
-    color: rgba(44, 36, 28, 0.5);
+    color: #909399;
   }
 }
 .tile-ops {
@@ -979,7 +978,7 @@ async function onBatchRemove() {
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
-  color: rgba(44, 36, 28, 0.55);
+  color: #909399;
 }
 .dialog-foot {
   display: flex;
@@ -991,7 +990,7 @@ async function onBatchRemove() {
 .queue-tip {
   margin-right: auto;
   font-size: 12px;
-  color: rgba(44, 36, 28, 0.55);
+  color: #909399;
 }
 @media (max-width: 900px) {
   .crop-dialog {
@@ -1005,7 +1004,7 @@ async function onBatchRemove() {
     max-height: 200px;
   }
   .stamps-title {
-    font-size: 22px;
+    font-size: 20px;
   }
 }
 </style>

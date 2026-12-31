@@ -274,12 +274,19 @@ try {
                 }
             }
         }
-        $sqlSrc = Join-Path $root "doc\db\album_add_splat_job.sql"
         $dbDst = Join-Path $DeployDir "db"
-        if (Test-Path $sqlSrc) {
-            New-Item -ItemType Directory -Force -Path $dbDst | Out-Null
-            Copy-Item -LiteralPath $sqlSrc -Destination (Join-Path $dbDst "album_add_splat_job.sql") -Force
-            Write-Host "    Synced db\album_add_splat_job.sql"
+        New-Item -ItemType Directory -Force -Path $dbDst | Out-Null
+        foreach ($sqlName in @(
+            'album_add_splat_job.sql',
+            'stamp_init.sql',
+            'journal_init.sql',
+            'album_add_photo_imu.sql'
+        )) {
+            $sqlSrc = Join-Path $root "doc\db\$sqlName"
+            if (Test-Path $sqlSrc) {
+                Copy-Item -LiteralPath $sqlSrc -Destination (Join-Path $dbDst $sqlName) -Force
+                Write-Host "    Synced db\$sqlName"
+            }
         }
         $deployResources = Join-Path $DeployDir "resources"
         $templateResources = Join-Path $templateRoot "resources"

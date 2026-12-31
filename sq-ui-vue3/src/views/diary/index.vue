@@ -152,6 +152,8 @@ import {
   defineAsyncComponent,
   getCurrentInstance,
   nextTick,
+  onActivated,
+  onDeactivated,
   onMounted,
   onUnmounted,
   ref,
@@ -496,9 +498,26 @@ function onUpdateContent({ pageNo, content }) {
   setContent(pageNo, content, { markDirty: true })
 }
 
-function paintMain(bg) {
+const DIARY_MAIN_BG = '#ebe6dc'
+let savedMainBg = null
+let paintedMain = false
+
+function paintMainDiaryBg() {
   const el = document.querySelector('.app-main')
-  if (el) el.style.background = bg
+  if (!el || paintedMain) return
+  // keep-alive 下离开页不会 unmount；必须在 deactivated 还原，否则其它页一直是日记米色
+  savedMainBg = el.style.background
+  el.style.background = DIARY_MAIN_BG
+  paintedMain = true
+}
+
+function restoreMainBg() {
+  const el = document.querySelector('.app-main')
+  if (!el || !paintedMain) return
+  if (savedMainBg) el.style.background = savedMainBg
+  else el.style.removeProperty('background')
+  savedMainBg = null
+  paintedMain = false
 }
 
 async function bootstrap() {
@@ -518,7 +537,7 @@ watch(tool, (v, old) => {
 })
 
 onMounted(() => {
-  paintMain('#ebe6dc')
+  paintMainDiaryBg()
   ensureDiaryFonts().then((ok) => {
     if (ok) bookRef.value?.rebakeVisible?.()
     // 失败只打控制台，避免一进页就弹「请硬刷新」（多为 check 误判或路径暂不可用）
@@ -531,9 +550,17 @@ onMounted(() => {
   onDiaryWheel._el = zoomEl
 })
 
+onActivated(() => {
+  paintMainDiaryBg()
+})
+
+onDeactivated(() => {
+  restoreMainBg()
+})
+
 onUnmounted(() => {
   flushAll()
-  paintMain('')
+  restoreMainBg()
   window.removeEventListener('keydown', onDiaryKeyZoom)
   onDiaryWheel._el?.removeEventListener('wheel', onDiaryWheel)
   onDiaryWheel._el = null
