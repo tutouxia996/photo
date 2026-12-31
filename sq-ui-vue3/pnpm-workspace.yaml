@@ -1,5 +1,15 @@
-# pnpm 11+: lifecycle scripts must be explicitly allowed
+# pnpm 11+: project settings live here (package.json "pnpm" field / most .npmrc keys are ignored)
+strictDepBuilds: false
+neverBuiltDependencies:
+  - canvas
+onlyBuiltDependencies:
+  - core-js
+  - es5-ext
+  - esbuild
+  - vue-demi
 allowBuilds:
+  canvas: false
   core-js: true
+  es5-ext: true
   esbuild: true
   vue-demi: true

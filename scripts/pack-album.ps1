@@ -134,16 +134,16 @@ try {
 
         Push-Location $uiDir
         try {
-            if (-not (Test-Path (Join-Path $uiDir "node_modules"))) {
-                Write-Host "    Installing dependencies..."
-                if ($pkgManager -eq "pnpm") {
-                    Invoke-Checked "pnpm" @("install", "--frozen-lockfile")
+            # pnpm 11 run 会先做 deps check/install；始终先 install，避免 ERR_PNPM_IGNORED_BUILDS
+            Write-Host "    Installing dependencies ($pkgManager)..."
+            if ($pkgManager -eq "pnpm") {
+                $env:npm_config_strict_dep_builds = "false"
+                Invoke-Checked "pnpm" @("install", "--frozen-lockfile", "--config.strict-dep-builds=false")
+            } else {
+                if (Test-Path (Join-Path $uiDir "package-lock.json")) {
+                    Invoke-Checked "npm" @("ci")
                 } else {
-                    if (Test-Path (Join-Path $uiDir "package-lock.json")) {
-                        Invoke-Checked "npm" @("ci")
-                    } else {
-                        Invoke-Checked "npm" @("install")
-                    }
+                    Invoke-Checked "npm" @("install")
                 }
             }
 
@@ -158,7 +158,7 @@ try {
                             Remove-Item -Force -ErrorAction SilentlyContinue
                     }
                     if ($pkgManager -eq "pnpm") {
-                        Invoke-Checked "pnpm" @("run", "build:prod")
+                        Invoke-Checked "pnpm" @("--config.strict-dep-builds=false", "run", "build:prod")
                     } else {
                         Invoke-Checked "npm" @("run", "build:prod")
                     }

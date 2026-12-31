@@ -16,7 +16,7 @@ sq:
   copyrightYear: 2025
   # 实例演示开关
   demoEnabled: true
-  # 文件路径 示例（ Windows配置D:/uploadPath，Linux配置 /home/uploadPath）
+  # 文件路径：本地开发默认 D:/uploadPath；部署机用 application-local.yml 覆盖为 E:/uploadPath
   profile: D:/uploadPath
   # 获取ip地址开关
   addressEnabled: true
@@ -145,6 +145,7 @@ xss:
 
 # 相册业务
 album:
+  # 本地开发默认 D:；部署机由 application-local.yml 覆盖为 E:/uploadPath/...
   uploadPath: D:/uploadPath/album/upload
   thumbPath: D:/uploadPath/album/cache/thumb
   # 视频浏览代理片（480p/720p/1080p），与原片目录分离，不入库、不在相册列表显示

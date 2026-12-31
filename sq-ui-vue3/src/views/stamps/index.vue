@@ -180,14 +180,16 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getToken } from '@/utils/auth'
 import { isExternal } from '@/utils/validate'
 import { addMyStamp, listMyStamps, removeMyStamp, updateMyStamp } from '@/api/stamps/mine'
 import { applyManualQuadCrop, autoCropStamps, revokeCropPreview } from '@/utils/stampAutoCrop'
-import StampInspect from '@/components/StampInspect/index.vue'
 import StampQuadEditor from '@/components/StampQuadEditor/index.vue'
+
+// 3D 查看依赖 three；勿同步引入，否则 Vite deps 缓存异常时整页路由加载失败
+const StampInspect = defineAsyncComponent(() => import('@/components/StampInspect/index.vue'))
 
 const list = ref([])
 const loading = ref(false)

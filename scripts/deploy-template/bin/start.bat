@@ -5,7 +5,8 @@ REM ============================================================
 REM  Optional: set FFMPEG_DIR. Otherwise auto-detect E:/D:/C:.
 REM ============================================================
 set "FFMPEG_DIR="
-set "JAVA_HEAP=-Xms1g -Xmx2g -XX:+UseG1GC"
+REM 16GB 机建议 6g：多目录并行缩略图曾用 2g 触发 OutOfMemoryError，扫一半退出
+set "JAVA_HEAP=-Xms2g -Xmx6g -XX:+UseG1GC"
 REM ============================================================
 
 echo.
@@ -109,8 +110,9 @@ set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" (
   echo.
   echo [FAILED] Java exit code %EXIT_CODE%
-  echo If heap error, edit JAVA_HEAP to: -Xms512m -Xmx1024m
+  echo If OutOfMemoryError during scan, raise JAVA_HEAP ^(e.g. -Xmx6g^) and scan one path at a time.
 )
+
 goto end
 
 :fail

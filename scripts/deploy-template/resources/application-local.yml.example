@@ -1,12 +1,14 @@
 # 复制为 application-local.yml 后按部署机环境修改（不要提交真实密钥到 Git）
 # MySQL 见 application-mysql-deploy.yml（root / photo）；Redis 密码若与默认不同，在下方填写
+# 路径约定：部署机固定 E:/uploadPath；本地开发固定 D:/uploadPath。选定后勿来回切。
+# 历史缩略图若还在 D:，保持 thumbPath=E:，先跑 bin\sync-thumbs-from-d.bat 合并到 E:
 
 spring:
   redis:
     password: 123456
 
 sq:
-  # 部署机默认 E:（与开发机 D: 对调）
+  # 部署机固定 E:（本地开发用 D:）
   profile: E:/uploadPath
 
 album:

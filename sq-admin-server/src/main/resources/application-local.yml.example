@@ -5,8 +5,16 @@
 # 3. 阿里云盘同步请在后台「相册管理 → 云盘同步」保存（也可在下方填默认回落值）
 # 4. 重启后端（开发：-Dspring.profiles.active=mysql-dev,local；部署：mysql-deploy,local）
 # 数据库账号见 application-mysql-dev.yml（开发）或 application-mysql-deploy.yml（部署），勿写在本文件
+# 路径约定：本地开发固定 D:/uploadPath；部署机固定 E:/uploadPath（见 scripts/deploy-template）
+
+sq:
+  profile: D:/uploadPath
 
 album:
+  uploadPath: D:/uploadPath/album/upload
+  thumbPath: D:/uploadPath/album/cache/thumb
+  proxyPath: D:/uploadPath/album/cache/proxy
+  localRoot: D:/uploadPath/album
   # 本机 3D 高斯（选相册视频 → 本机重建）。安装包与说明见：
   #   tools/3dgs-packages/README.md
   #   doc/3D高斯重建-1050Ti.md
