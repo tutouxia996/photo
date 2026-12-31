@@ -13,9 +13,7 @@
       <div class="si-veil" @click="close" />
       <div ref="viewportRef" class="si-viewport" :class="{ lifting }" @click.stop />
       <div class="si-chrome" aria-hidden="true">
-        <span>{{ stamp.title || '邮票' }}</span>
-        <span class="dot">·</span>
-        <span>拖动旋转</span>
+        <span>拖动旋转看背面</span>
         <span class="dot">·</span>
         <span>滚轮放大</span>
         <span class="dot">·</span>
@@ -88,7 +86,14 @@ async function setup() {
   const my = ++paintGen
   let faces
   try {
-    faces = await paintStampFaces(mediaUrl(props.stamp.imageUrl))
+    faces = await paintStampFaces(mediaUrl(props.stamp.imageUrl), {
+      title: props.stamp.title,
+      catalogNo: props.stamp.catalogNo,
+      issueYear: props.stamp.issueYear,
+      setTitle: props.stamp.setTitle,
+      sortInSet: props.stamp.sortInSet,
+      remark: props.stamp.remark
+    })
   } catch (e) {
     return
   }

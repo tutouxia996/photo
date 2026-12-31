@@ -7,7 +7,13 @@ import java.util.List;
 
 public interface IBizStampService extends IService<BizStamp> {
 
-    List<BizStamp> listMine(String username, String keyword);
+    /**
+     * @param keyword   标题/志号/备注
+     * @param setId     筛选某套；与 ungrouped 互斥时优先 setId
+     * @param ungrouped true 仅未分组
+     * @param sort      id | set | year，默认 id
+     */
+    List<BizStamp> listMine(String username, String keyword, Long setId, Boolean ungrouped, String sort);
 
     BizStamp getMine(Long stampId, String username);
 

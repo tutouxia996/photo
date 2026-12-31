@@ -279,6 +279,7 @@ try {
         foreach ($sqlName in @(
             'album_add_splat_job.sql',
             'stamp_init.sql',
+            'stamp_set.sql',
             'journal_init.sql',
             'album_add_photo_imu.sql'
         )) {

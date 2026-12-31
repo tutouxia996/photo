@@ -2,7 +2,6 @@
   <div class="cmbok-shelf">
     <header class="shelf-top">
       <div class="shelf-top-row">
-        <h1 class="shelf-title">仿真书架</h1>
         <div class="mode-switch" role="tablist">
           <button
             type="button"
@@ -1179,7 +1178,7 @@ async function onFilesPicked(e) {
 
 .shelf-top-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 14px;
   flex-wrap: wrap;
 }
@@ -1318,14 +1317,6 @@ async function onFilesPicked(e) {
 
 .file-input {
   display: none;
-}
-
-.shelf-title {
-  margin: 0;
-  font-size: 28px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  line-height: 1;
 }
 
 .mode-switch {
@@ -2187,10 +2178,6 @@ async function onFilesPicked(e) {
   .cmbok-shelf {
     margin: 0 -12px -12px;
     padding: 16px 14px 48px;
-  }
-
-  .shelf-title {
-    font-size: 22px;
   }
 
   .shelf-row-3d {

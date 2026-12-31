@@ -201,8 +201,13 @@ export function disposeStampCard(container, state) {
   state.initialized = false
 }
 
-/** 正面直接用抠好的票面（保留透明齿孔）；背面同轮廓浅色纸，无额外边框垫层 */
-export async function paintStampFaces(imageUrl) {
+/**
+ * 正面直接用抠好的票面（保留透明齿孔）；
+ * 背面同轮廓浅色纸，居中写入标题/志号等详情。
+ * @param {string} imageUrl
+ * @param {{ title?: string, catalogNo?: string, issueYear?: number|string, setTitle?: string, sortInSet?: number, remark?: string }=} meta
+ */
+export async function paintStampFaces(imageUrl, meta = null) {
   const img = await loadImage(imageUrl)
   const max = 1600
   const scale = Math.min(1, max / Math.max(img.width, img.height))
@@ -234,9 +239,125 @@ export async function paintStampFaces(imageUrl) {
   for (let i = 0; i < 28; i++) {
     bctx.fillRect(Math.random() * iw, Math.random() * ih, 1.5, 14)
   }
+  // 详情文字同样裁在票面 alpha 内，避免溢出齿孔外
+  paintBackMeta(bctx, iw, ih, meta)
   bctx.globalCompositeOperation = 'source-over'
 
   return { front, back }
+}
+
+function paintBackMeta(ctx, iw, ih, meta) {
+  if (!meta) return
+  const title = String(meta.title || '').trim() || '未命名邮票'
+  const catalog = String(meta.catalogNo || '').trim()
+  const year = meta.issueYear != null && meta.issueYear !== '' ? String(meta.issueYear) : ''
+  const setTitle = String(meta.setTitle || '').trim()
+  const sortInSet = meta.sortInSet != null ? String(meta.sortInSet) : ''
+  const remark = String(meta.remark || '').trim()
+
+  const padX = Math.max(18, Math.round(iw * 0.12))
+  const padY = Math.max(20, Math.round(ih * 0.1))
+  const maxW = Math.max(40, iw - padX * 2)
+  const titleSize = Math.max(18, Math.min(42, Math.round(Math.min(iw, ih) * 0.085)))
+  const bodySize = Math.max(13, Math.min(24, Math.round(titleSize * 0.58)))
+  const titleLineH = Math.round(titleSize * 1.25)
+  const bodyLineH = Math.round(bodySize * 1.4)
+  const gapAfterTitle = Math.round(titleSize * 0.28)
+  const gapBeforeRemark = Math.round(bodySize * 0.2)
+  const fontFamily = '"Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
+  const cx = iw / 2
+
+  // 先量排版，再整块水平/垂直居中绘制（不再做镜像）
+  ctx.save()
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'top'
+
+  ctx.font = `600 ${titleSize}px ${fontFamily}`
+  const titleLines = wrapLines(ctx, title, maxW, 3)
+  const bodyLines = []
+  ctx.font = `400 ${bodySize}px ${fontFamily}`
+  if (catalog) bodyLines.push(truncateToWidth(ctx, `志号  ${catalog}`, maxW))
+  if (year) bodyLines.push(truncateToWidth(ctx, `年份  ${year}`, maxW))
+  if (setTitle) {
+    const setLine = sortInSet ? `套票  ${setTitle} · ${sortInSet}` : `套票  ${setTitle}`
+    bodyLines.push(truncateToWidth(ctx, setLine, maxW))
+  }
+  const remarkLines = remark ? wrapLines(ctx, remark, maxW, 4) : []
+
+  let blockH = titleLines.length * titleLineH
+  if (bodyLines.length || remarkLines.length) blockH += gapAfterTitle
+  blockH += bodyLines.length * bodyLineH
+  if (remarkLines.length) {
+    blockH += gapBeforeRemark
+    blockH += remarkLines.length * bodyLineH
+  }
+
+  const usableH = Math.max(0, ih - padY * 2)
+  let y = padY + Math.max(0, (usableH - blockH) / 2)
+
+  ctx.font = `600 ${titleSize}px ${fontFamily}`
+  ctx.fillStyle = 'rgba(52, 40, 28, 0.88)'
+  for (const line of titleLines) {
+    ctx.fillText(line, cx, y)
+    y += titleLineH
+  }
+
+  if (bodyLines.length || remarkLines.length) y += gapAfterTitle
+
+  ctx.font = `400 ${bodySize}px ${fontFamily}`
+  ctx.fillStyle = 'rgba(70, 55, 40, 0.78)'
+  for (const line of bodyLines) {
+    ctx.fillText(line, cx, y)
+    y += bodyLineH
+  }
+
+  if (remarkLines.length) {
+    y += gapBeforeRemark
+    ctx.fillStyle = 'rgba(70, 55, 40, 0.62)'
+    for (const line of remarkLines) {
+      ctx.fillText(line, cx, y)
+      y += bodyLineH
+    }
+  }
+  ctx.restore()
+}
+
+function wrapLines(ctx, text, maxW, maxLines) {
+  const chars = Array.from(String(text || ''))
+  if (!chars.length) return []
+  const out = []
+  let line = ''
+  for (let i = 0; i < chars.length; i++) {
+    const next = line + chars[i]
+    if (ctx.measureText(next).width > maxW && line) {
+      out.push(line)
+      line = chars[i]
+      if (out.length >= maxLines) {
+        out[out.length - 1] = truncateToWidth(ctx, out[out.length - 1], maxW)
+        return out
+      }
+    } else {
+      line = next
+    }
+  }
+  if (line) {
+    if (out.length >= maxLines) {
+      out[out.length - 1] = truncateToWidth(ctx, out[out.length - 1] + line, maxW)
+    } else {
+      out.push(truncateToWidth(ctx, line, maxW))
+    }
+  }
+  return out
+}
+
+function truncateToWidth(ctx, text, maxW) {
+  if (ctx.measureText(text).width <= maxW) return text
+  const ell = '…'
+  let s = text
+  while (s.length > 1 && ctx.measureText(s + ell).width > maxW) {
+    s = s.slice(0, -1)
+  }
+  return s + ell
 }
 
 function loadImage(url) {

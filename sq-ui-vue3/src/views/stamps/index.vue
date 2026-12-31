@@ -1,19 +1,32 @@
 <template>
   <div class="stamps-page">
     <header class="stamps-header">
-      <div>
-        <h1 class="stamps-title">我的邮票</h1>
-        <p class="stamps-lead">黑底拍摄可一图多票；自动识别后逐枚核对，不准时可拖四角或新增框选</p>
-      </div>
+      <p class="stamps-lead">黑底拍摄可一图多票；详情在票背，右键可编辑或删除</p>
       <div class="header-actions">
         <el-input
           v-model="keyword"
           clearable
           class="search-input"
           placeholder="搜索标题 / 志号"
-          @clear="loadList"
           @keyup.enter="loadList"
         />
+        <el-select v-model="filterSetKey" class="filter-select" placeholder="套票筛选">
+          <el-option label="全部" value="all" />
+          <el-option label="未分组" value="ungrouped" />
+          <el-option
+            v-for="s in setList"
+            :key="s.setId"
+            :label="`${s.title}（${s.stampCount || 0}）`"
+            :value="String(s.setId)"
+          />
+        </el-select>
+        <el-select v-model="sortKey" class="sort-select" placeholder="排序">
+          <el-option label="最新" value="id" />
+          <el-option label="按套" value="set" />
+          <el-option label="按年份" value="year" />
+        </el-select>
+        <el-button type="primary" @click="loadList">查询</el-button>
+        <el-button @click="resetFilters">重置</el-button>
         <el-button :type="selectMode ? 'warning' : 'default'" @click="toggleSelectMode">
           {{ selectMode ? '取消选择' : '批量选择' }}
         </el-button>
@@ -37,9 +50,14 @@
       >
         全选（已选 {{ selectedIds.length }}）
       </el-checkbox>
-      <el-button type="danger" :disabled="!selectedIds.length" :loading="batchRemoving" @click="onBatchRemove">
-        删除所选
-      </el-button>
+      <div class="batch-ops">
+        <el-button :disabled="!selectedIds.length" :loading="batchAssigning" @click="openAssignDialog">
+          归入套票
+        </el-button>
+        <el-button type="danger" :disabled="!selectedIds.length" :loading="batchRemoving" @click="onBatchRemove">
+          删除所选
+        </el-button>
+      </div>
     </div>
 
     <div v-loading="loading" class="stamps-body">
@@ -55,7 +73,9 @@
           type="button"
           class="stamp-tile"
           :class="{ 'is-selected': selectedIds.includes(item.stampId), 'is-select-mode': selectMode }"
+          :title="item.title || '邮票'"
           @click="onTileClick(item)"
+          @contextmenu.prevent="onTileContextMenu(item, $event)"
         >
           <span v-if="selectMode" class="tile-check" @click.stop>
             <el-checkbox
@@ -64,19 +84,29 @@
             />
           </span>
           <span class="stamp-frame">
-            <img :src="mediaUrl(item.thumbUrl || item.imageUrl)" :alt="item.title" loading="lazy" />
-          </span>
-          <span class="stamp-caption">
-            <span class="name">{{ item.title || '未命名' }}</span>
-            <span v-if="item.catalogNo" class="meta">{{ item.catalogNo }}</span>
-          </span>
-          <span v-if="!selectMode" class="tile-ops" @click.stop>
-            <el-button link type="primary" @click="editMeta(item)">编辑</el-button>
-            <el-button link type="danger" @click="onRemove(item)">删除</el-button>
+            <img :src="mediaUrl(item.thumbUrl || item.imageUrl)" :alt="item.title || '邮票'" loading="lazy" />
           </span>
         </button>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="ctxMenu.visible"
+        class="stamp-ctx-mask"
+        @click="closeCtxMenu"
+        @contextmenu.prevent="closeCtxMenu"
+      >
+        <div
+          class="stamp-ctx-menu"
+          :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
+          @click.stop
+        >
+          <button type="button" class="ctx-item" @click="onCtxEdit">编辑</button>
+          <button type="button" class="ctx-item is-danger" @click="onCtxRemove">删除</button>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- 自动识别 + 四角手动框选矫正 -->
     <el-dialog
@@ -109,8 +139,11 @@
             <p v-else class="preview-empty">{{ detecting ? '正在识别票面…' : '拖动四角后生成预览' }}</p>
           </div>
           <el-form label-width="72px" class="crop-form">
+            <el-form-item v-if="readyCropCount > 1" label="套票名">
+              <el-input v-model="draftSetTitle" placeholder="多枚入库将归入此套；可空则用文件名" />
+            </el-form-item>
             <el-form-item label="标题">
-              <el-input v-model="draftTitle" placeholder="可填套票名 / 自定义名" />
+              <el-input v-model="draftTitle" placeholder="本枚票名" />
             </el-form-item>
             <el-form-item label="志号">
               <el-input v-model="draftCatalog" placeholder="可选，如 J1、T46" />
@@ -159,6 +192,19 @@
         <el-form-item label="标题">
           <el-input v-model="editForm.title" />
         </el-form-item>
+        <el-form-item label="套票">
+          <div class="set-edit-row">
+            <el-select v-model="editForm.setId" clearable placeholder="未分组" class="set-edit-select">
+              <el-option
+                v-for="s in setList"
+                :key="s.setId"
+                :label="s.title"
+                :value="s.setId"
+              />
+            </el-select>
+            <el-button @click="promptCreateSetForEdit">新建套</el-button>
+          </div>
+        </el-form-item>
         <el-form-item label="志号">
           <el-input v-model="editForm.catalogNo" />
         </el-form-item>
@@ -175,6 +221,43 @@
       </template>
     </el-dialog>
 
+    <el-dialog v-model="assignVisible" title="归入套票" width="420px" destroy-on-close>
+      <el-form label-width="88px">
+        <el-form-item label="选择套票">
+          <el-select
+            v-model="assignSetId"
+            clearable
+            filterable
+            :placeholder="setList.length ? '选择已有套票，或留空移出分组' : '暂无套票，请先新建'"
+            class="assign-select"
+          >
+            <el-option
+              v-for="s in setList"
+              :key="s.setId"
+              :label="`${s.title}（${s.stampCount || 0}）`"
+              :value="s.setId"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="新建套票">
+          <div class="set-edit-row">
+            <el-input v-model="assignNewTitle" placeholder="例如：T46 庚申年" clearable @keyup.enter="createSetForAssign" />
+            <el-button type="primary" :loading="assignCreating" :disabled="!assignNewTitle.trim()" @click="createSetForAssign">
+              创建并选中
+            </el-button>
+          </div>
+        </el-form-item>
+        <p class="assign-hint">
+          将把已选 {{ selectedIds.length }} 枚归入所选套票。
+          若还没有套，先在上方新建；不选套票点确定则移出分组。
+        </p>
+      </el-form>
+      <template #footer>
+        <el-button @click="assignVisible = false">取消</el-button>
+        <el-button type="primary" :loading="batchAssigning" @click="confirmAssign">确定</el-button>
+      </template>
+    </el-dialog>
+
     <StampInspect :stamp="inspectStamp" @close="inspectStamp = null" />
   </div>
 </template>
@@ -184,7 +267,15 @@ import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref }
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getToken } from '@/utils/auth'
 import { isExternal } from '@/utils/validate'
-import { addMyStamp, listMyStamps, removeMyStamp, updateMyStamp } from '@/api/stamps/mine'
+import {
+  addMyStamp,
+  addMyStampSet,
+  assignStampsToSet,
+  listMyStampSets,
+  listMyStamps,
+  removeMyStamp,
+  updateMyStamp
+} from '@/api/stamps/mine'
 import { applyManualQuadCrop, autoCropStamps, revokeCropPreview } from '@/utils/stampAutoCrop'
 import StampQuadEditor from '@/components/StampQuadEditor/index.vue'
 
@@ -192,12 +283,26 @@ import StampQuadEditor from '@/components/StampQuadEditor/index.vue'
 const StampInspect = defineAsyncComponent(() => import('@/components/StampInspect/index.vue'))
 
 const list = ref([])
+const setList = ref([])
 const loading = ref(false)
 const keyword = ref('')
+const filterSetKey = ref('all')
+const sortKey = ref('id')
 const fileInputRef = ref(null)
 const selectMode = ref(false)
 const selectedIds = ref([])
 const batchRemoving = ref(false)
+const batchAssigning = ref(false)
+const assignVisible = ref(false)
+const assignSetId = ref(null)
+const assignNewTitle = ref('')
+const assignCreating = ref(false)
+const ctxMenu = reactive({
+  visible: false,
+  x: 0,
+  y: 0,
+  item: null
+})
 
 const isAllSelected = computed(
   () => list.value.length > 0 && selectedIds.value.length === list.value.length
@@ -237,6 +342,7 @@ const currentCrop = ref(null)
 const currentFile = ref(null)
 const sourcePreviewUrl = ref('')
 const draftTitle = ref('')
+const draftSetTitle = ref('')
 const draftCatalog = ref('')
 const draftYear = ref(undefined)
 const saving = ref(false)
@@ -250,17 +356,24 @@ const editForm = reactive({
   title: '',
   catalogNo: '',
   issueYear: undefined,
-  remark: ''
+  remark: '',
+  setId: null,
+  _hadSet: false
 })
 
 const inspectStamp = ref(null)
 
 onMounted(() => {
+  loadSets()
   loadList()
+  window.addEventListener('scroll', closeCtxMenu, true)
+  window.addEventListener('keydown', onCtxKeydown)
 })
 
 onUnmounted(() => {
   resetCropQueue()
+  window.removeEventListener('scroll', closeCtxMenu, true)
+  window.removeEventListener('keydown', onCtxKeydown)
 })
 
 function mediaUrl(path) {
@@ -269,10 +382,72 @@ function mediaUrl(path) {
   return import.meta.env.VITE_APP_BASE_API + path
 }
 
+function closeCtxMenu() {
+  ctxMenu.visible = false
+  ctxMenu.item = null
+}
+
+function onCtxKeydown(e) {
+  if (e.key === 'Escape') closeCtxMenu()
+}
+
+function onTileContextMenu(item, e) {
+  if (selectMode.value) return
+  const pad = 8
+  const menuW = 128
+  const menuH = 84
+  let x = e.clientX
+  let y = e.clientY
+  if (x + menuW + pad > window.innerWidth) x = Math.max(pad, window.innerWidth - menuW - pad)
+  if (y + menuH + pad > window.innerHeight) y = Math.max(pad, window.innerHeight - menuH - pad)
+  ctxMenu.item = item
+  ctxMenu.x = x
+  ctxMenu.y = y
+  ctxMenu.visible = true
+}
+
+function onCtxEdit() {
+  const item = ctxMenu.item
+  closeCtxMenu()
+  if (item) editMeta(item)
+}
+
+function onCtxRemove() {
+  const item = ctxMenu.item
+  closeCtxMenu()
+  if (item) onRemove(item)
+}
+
+async function loadSets() {
+  try {
+    const res = await listMyStampSets()
+    setList.value = res.data || []
+  } catch (e) {
+    setList.value = []
+    console.warn('加载套票列表失败', e)
+  }
+}
+
+function resetFilters() {
+  keyword.value = ''
+  filterSetKey.value = 'all'
+  sortKey.value = 'id'
+  loadList()
+}
+
 async function loadList() {
   loading.value = true
   try {
-    const res = await listMyStamps({ q: keyword.value || undefined })
+    const params = {
+      q: keyword.value || undefined,
+      sort: sortKey.value || 'id'
+    }
+    if (filterSetKey.value === 'ungrouped') {
+      params.ungrouped = true
+    } else if (filterSetKey.value && filterSetKey.value !== 'all') {
+      params.setId = Number(filterSetKey.value)
+    }
+    const res = await listMyStamps(params)
     list.value = res.data || []
     // 列表刷新后去掉已不存在的选中项
     const alive = new Set(list.value.map((x) => x.stampId))
@@ -575,6 +750,7 @@ function resetCropQueue() {
   currentFile.value = null
   cropQueue.value = []
   cropIndex.value = 0
+  draftSetTitle.value = ''
   detecting.value = false
   warping.value = false
 }
@@ -621,7 +797,7 @@ async function prepareCropBlob(file, done) {
   if (!done.blob) throw new Error('票面尚未生成，请稍候或拖动四角')
 }
 
-async function saveQueueItem(item) {
+async function saveQueueItem(item, setCtx) {
   const done = item.crop
   const origFile = item.file
   if (!done) throw new Error('缺少裁切结果')
@@ -639,7 +815,7 @@ async function saveQueueItem(item) {
   }
   const uploaded = await uploadBlob(done.blob, done.sourceName || origFile?.name || 'stamp.jpg')
   const title = item.draftTitle || queueItemTitle(item) || '未命名邮票'
-  await addMyStamp({
+  const payload = {
     title,
     catalogNo: item.draftCatalog || '',
     issueYear: item.draftYear || null,
@@ -648,9 +824,22 @@ async function saveQueueItem(item) {
     originalUrl,
     width: done.width,
     height: done.height
-  })
+  }
+  if (setCtx?.setId) {
+    payload.setId = setCtx.setId
+    payload.sortInSet = setCtx.nextSort()
+  }
+  await addMyStamp(payload)
   revokeCropPreview(done)
   item.crop = null
+}
+
+function resolveBatchSetTitle(pending) {
+  const named = (draftSetTitle.value || '').trim()
+  if (named) return named
+  const first = pending[0]
+  const base = (first?.file?.name || first?.crop?.sourceName || '').replace(/\.[^.]+$/, '')
+  return base || '未命名套票'
 }
 
 /** 一次入库队列中全部已识别票面 */
@@ -665,17 +854,34 @@ async function confirmAll() {
   warping.value = true
   let ok = 0
   try {
+    let setCtx = null
+    if (pending.length > 1) {
+      const created = await addMyStampSet({ title: resolveBatchSetTitle(pending) })
+      const setId = created?.data?.setId
+      if (!setId) throw new Error('创建套票失败')
+      let sort = 0
+      setCtx = {
+        setId,
+        nextSort() {
+          sort += 1
+          return sort
+        }
+      }
+    }
     for (const item of pending) {
-      await saveQueueItem(item)
+      await saveQueueItem(item, setCtx)
       ok++
     }
-    ElMessage.success(ok > 1 ? `已全部入库 ${ok} 枚` : '已入库（原图已保留）')
+    ElMessage.success(ok > 1 ? `已全部入库 ${ok} 枚（已成套）` : '已入库（原图已保留）')
     cropVisible.value = false
     resetCropQueue()
+    draftSetTitle.value = ''
+    await loadSets()
     await loadList()
   } catch (e) {
     if (e?.message) ElMessage.error(ok ? `已入库 ${ok} 枚后失败：${e.message}` : e.message)
     // 失败时刷新列表，保留未入库项继续改
+    await loadSets()
     await loadList()
   } finally {
     warping.value = false
@@ -728,18 +934,90 @@ function editMeta(item) {
   editForm.catalogNo = item.catalogNo || ''
   editForm.issueYear = item.issueYear || undefined
   editForm.remark = item.remark || ''
+  editForm.setId = item.setId || null
+  editForm._hadSet = !!item.setId
   editVisible.value = true
+}
+
+async function promptCreateSetForEdit() {
+  try {
+    const { value } = await ElMessageBox.prompt('输入套票名称', '新建套票', {
+      confirmButtonText: '创建',
+      cancelButtonText: '取消',
+      inputPattern: /\S+/,
+      inputErrorMessage: '请填写套名'
+    })
+    const res = await addMyStampSet({ title: String(value).trim() })
+    const created = res?.data
+    await loadSets()
+    if (created?.setId) editForm.setId = created.setId
+    ElMessage.success('已创建套票')
+  } catch {
+    /* cancel */
+  }
 }
 
 async function saveEdit() {
   saving.value = true
   try {
-    await updateMyStamp({ ...editForm })
+    const payload = {
+      stampId: editForm.stampId,
+      title: editForm.title,
+      catalogNo: editForm.catalogNo,
+      issueYear: editForm.issueYear,
+      remark: editForm.remark
+    }
+    if (editForm.setId) {
+      payload.setId = editForm.setId
+    } else if (editForm._hadSet) {
+      payload.clearSet = true
+    }
+    await updateMyStamp(payload)
     ElMessage.success('已保存')
     editVisible.value = false
+    await loadSets()
     await loadList()
   } finally {
     saving.value = false
+  }
+}
+
+async function openAssignDialog() {
+  assignSetId.value = null
+  assignNewTitle.value = ''
+  assignVisible.value = true
+  await loadSets()
+}
+
+async function createSetForAssign() {
+  const title = assignNewTitle.value.trim()
+  if (!title) return
+  assignCreating.value = true
+  try {
+    const res = await addMyStampSet({ title })
+    await loadSets()
+    if (res?.data?.setId) assignSetId.value = res.data.setId
+    assignNewTitle.value = ''
+    ElMessage.success('已创建套票')
+  } finally {
+    assignCreating.value = false
+  }
+}
+
+async function confirmAssign() {
+  const ids = [...selectedIds.value]
+  if (!ids.length) return
+  batchAssigning.value = true
+  try {
+    await assignStampsToSet(ids, assignSetId.value || null)
+    ElMessage.success(assignSetId.value ? '已归入套票' : '已移出套票')
+    assignVisible.value = false
+    selectedIds.value = []
+    selectMode.value = false
+    await loadSets()
+    await loadList()
+  } finally {
+    batchAssigning.value = false
   }
 }
 
@@ -748,6 +1026,7 @@ async function onRemove(item) {
     await ElMessageBox.confirm(`删除「${item.title || '未命名'}」？`, '提示', { type: 'warning' })
     await removeMyStamp(item.stampId)
     ElMessage.success('已删除')
+    await loadSets()
     await loadList()
   } catch (e) {
     /* cancel */
@@ -782,6 +1061,7 @@ async function onBatchRemove() {
     else ElMessage.success(`已删除 ${ok} 枚`)
     selectedIds.value = []
     if (!list.value.length || ok === list.value.length) selectMode.value = false
+    await loadSets()
     await loadList()
   } finally {
     batchRemoving.value = false
@@ -799,19 +1079,13 @@ async function onBatchRemove() {
 .stamps-header {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
-  align-items: flex-end;
+  gap: 12px;
+  align-items: center;
   justify-content: space-between;
   margin-bottom: 20px;
 }
-.stamps-title {
-  margin: 0;
-  font-size: 22px;
-  font-weight: 600;
-  color: #303133;
-}
 .stamps-lead {
-  margin: 8px 0 0;
+  margin: 0;
   font-size: 14px;
   color: #909399;
 }
@@ -822,7 +1096,11 @@ async function onBatchRemove() {
   align-items: center;
 }
 .search-input {
-  width: min(240px, 70vw);
+  width: min(200px, 60vw);
+}
+.filter-select,
+.sort-select {
+  width: 140px;
 }
 .batch-bar {
   display: flex;
@@ -835,6 +1113,28 @@ async function onBatchRemove() {
   border-radius: 8px;
   background: #f5f7fa;
   border: 1px solid #ebeef5;
+}
+.batch-ops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.set-edit-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  align-items: center;
+}
+.set-edit-select,
+.assign-select {
+  flex: 1;
+  min-width: 0;
+}
+.assign-hint {
+  margin: 0;
+  font-size: 12px;
+  color: #909399;
+  line-height: 1.5;
 }
 .stamps-body {
   min-height: 240px;
@@ -853,8 +1153,8 @@ async function onBatchRemove() {
 }
 .stamp-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-  gap: 18px 14px;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 20px 16px;
 }
 .stamp-tile {
   appearance: none;
@@ -912,29 +1212,6 @@ async function onBatchRemove() {
     background: transparent;
     filter: none;
   }
-}
-.stamp-caption {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 8px;
-  .name {
-    font-size: 13px;
-    color: #303133;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .meta {
-    font-size: 12px;
-    color: #909399;
-  }
-}
-.tile-ops {
-  display: flex;
-  gap: 4px;
-  margin-top: 2px;
-  opacity: 0.75;
 }
 .crop-dialog {
   display: grid;
@@ -1003,8 +1280,43 @@ async function onBatchRemove() {
   .preview-img {
     max-height: 200px;
   }
-  .stamps-title {
-    font-size: 20px;
+}
+</style>
+
+<style lang="scss">
+/* Teleport 到 body：不走 scoped */
+.stamp-ctx-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 4100;
+}
+.stamp-ctx-menu {
+  position: fixed;
+  min-width: 120px;
+  padding: 6px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #ebeef5;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.stamp-ctx-menu .ctx-item {
+  appearance: none;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: #303133;
+  cursor: pointer;
+  &:hover {
+    background: #f5f7fa;
+  }
+  &.is-danger {
+    color: #f56c6c;
   }
 }
 </style>

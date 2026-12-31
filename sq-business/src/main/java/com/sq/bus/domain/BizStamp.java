@@ -1,6 +1,7 @@
 package com.sq.bus.domain;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.fasterxml.jackson.annotation.JsonFormat;
@@ -39,6 +40,12 @@ public class BizStamp implements Serializable {
 
     private String remark;
 
+    /** 所属套票（可空） */
+    private Long setId;
+
+    /** 套内顺序 */
+    private Integer sortInSet;
+
     private String createBy;
 
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
@@ -51,4 +58,12 @@ public class BizStamp implements Serializable {
 
     /** 0 正常 2 删除 */
     private String delFlag;
+
+    /** 套名（列表回填） */
+    @TableField(exist = false)
+    private String setTitle;
+
+    /** 编辑时移出套票（exist=false） */
+    @TableField(exist = false)
+    private Boolean clearSet;
 }
