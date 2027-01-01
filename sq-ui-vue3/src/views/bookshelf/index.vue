@@ -118,13 +118,20 @@
       </p>
     </header>
 
-    <div v-if="!books.length" class="shelf-empty">
+    <div v-if="!books.length && mode !== 'upright'" class="shelf-empty">
       <p>书架还是空的</p>
       <p class="shelf-empty-hint">点击右上角「导入本地图书」上传到服务器，再点击书籍即可阅读</p>
     </div>
 
-    <!-- 纯净竖立：立体书块；悬停出图标，点击图标再选摆放样式 -->
+    <!-- 纯净竖立：按宽度自适应多层搁板（默认三层等高） -->
     <div v-else-if="mode === 'upright'" class="shelf-scene upright">
+      <div
+        v-for="(row, ri) in uprightRows"
+        :key="'u' + ri"
+        class="upright-block"
+        :class="{ 'drop-hover': !!dragId && dragOverTarget?.shelfRow === ri }"
+        :data-shelf-row="ri"
+      >
       <TransitionGroup
         name="book-move"
         tag="div"
@@ -132,23 +139,23 @@
         @mouseleave="onRowLeave"
       >
         <div
-          v-for="(book, bookIdx) in books"
-          :key="book.id"
+          v-for="cell in row"
+          :key="cell.book.id"
           class="book"
-          :data-book-id="book.id"
-          :title="ownerHint(book)"
-          :class="bookStateClass(book)"
-          :style="bookCssVars(book, bookIdx)"
-          @mouseenter="activateBook(book.id)"
-          @pointerdown="onBookPointerDown($event, book, bookIdx)"
+          :data-book-id="cell.book.id"
+          :title="ownerHint(cell.book)"
+          :class="bookStateClass(cell.book)"
+          :style="bookCssVars(cell.book, cell.index)"
+          @mouseenter="activateBook(cell.book.id)"
+          @pointerdown="onBookPointerDown($event, cell.book, cell.index)"
         >
           <span
             v-if="selectMode"
             class="select-mark"
-            :class="{ on: isSelected(book.id) }"
+            :class="{ on: isSelected(cell.book.id) }"
             aria-hidden="true"
           >
-            <svg v-if="isSelected(book.id)" viewBox="0 0 24 24">
+            <svg v-if="isSelected(cell.book.id)" viewBox="0 0 24 24">
               <path
                 fill="currentColor"
                 d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z"
@@ -159,19 +166,23 @@
           <div class="book-motion">
             <div class="book-cube">
               <!-- 展陈：封面朝外 -->
-              <template v-if="bookStance(book) === 'showcase'">
+              <template v-if="bookStance(cell.book) === 'showcase'">
                 <div class="face cover-front-idle">
-                  <img :src="coverUrl(book)" :alt="book.shortTitle" draggable="false" />
+                  <img
+                    :src="coverUrl(cell.book)"
+                    :alt="cell.book.shortTitle"
+                    draggable="false"
+                  />
                 </div>
                 <div class="face cover-spine-mini" />
               </template>
               <!-- 平躺：书脊横放朝外（竖书脊旋转，不是封面裁切） -->
-              <template v-else-if="bookStance(book) === 'flat'">
+              <template v-else-if="bookStance(cell.book) === 'flat'">
                 <div class="flat-slab">
                   <div class="flat-spine-rot">
                     <img
-                      :src="spineUrl(book)"
-                      :alt="book.shortTitle"
+                      :src="spineUrl(cell.book)"
+                      :alt="cell.book.shortTitle"
                       draggable="false"
                     />
                   </div>
@@ -182,32 +193,40 @@
               <!-- 竖立 / 左倾 / 右倾 -->
               <template v-else>
                 <div class="face spine-face">
-                  <img :src="spineUrl(book)" :alt="book.shortTitle" draggable="false" />
+                  <img
+                    :src="spineUrl(cell.book)"
+                    :alt="cell.book.shortTitle"
+                    draggable="false"
+                  />
                   <span class="spine-gloss" />
                 </div>
                 <div
                   v-if="
-                    activeId === book.id &&
-                    (bookStance(book) === 'upright' ||
-                      bookStance(book) === 'leanLeft' ||
-                      bookStance(book) === 'leanRight')
+                    activeId === cell.book.id &&
+                    (bookStance(cell.book) === 'upright' ||
+                      bookStance(cell.book) === 'leanLeft' ||
+                      bookStance(cell.book) === 'leanRight')
                   "
                   class="face cover-face"
                 >
-                  <img :src="coverUrl(book)" alt="" draggable="false" />
+                  <img :src="coverUrl(cell.book)" alt="" draggable="false" />
                 </div>
               </template>
             </div>
           </div>
 
           <!-- 交互层：只跟倾斜角走（2D），不进 3D 抽出，保证可点 -->
-          <div v-if="!selectMode" class="book-chrome" @mouseenter="activateBook(book.id)">
+          <div
+            v-if="!selectMode"
+            class="book-chrome"
+            @mouseenter="activateBook(cell.book.id)"
+          >
             <button
-              v-show="activeId === book.id"
+              v-show="activeId === cell.book.id"
               type="button"
               class="stance-pin"
               title="摆放样式"
-              @click.stop="onPinDown(book.id)"
+              @click.stop="onPinDown(cell.book.id)"
             >
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path
@@ -218,7 +237,7 @@
             </button>
 
             <div
-              v-show="menuId === book.id"
+              v-show="menuId === cell.book.id"
               class="stance-pop"
               @mousedown.stop
               @click.stop
@@ -230,12 +249,12 @@
                   type="button"
                   class="stance-opt"
                   :class="{
-                    on: bookStance(book) === opt.id,
-                    disabled: !canSetStance(book, opt.id)
+                    on: bookStance(cell.book) === opt.id,
+                    disabled: !canSetStance(cell.book, opt.id)
                   }"
-                  :disabled="!canSetStance(book, opt.id)"
-                  :title="stanceDisabledReason(book, opt.id)"
-                  @click.stop.prevent="setBookStance(book, opt.id)"
+                  :disabled="!canSetStance(cell.book, opt.id)"
+                  :title="stanceDisabledReason(cell.book, opt.id)"
+                  @click.stop.prevent="setBookStance(cell.book, opt.id)"
                 >
                   {{ opt.label }}
                 </button>
@@ -247,6 +266,7 @@
         </div>
       </TransitionGroup>
       <div class="shelf-board" aria-hidden="true" />
+      </div>
     </div>
 
     <!-- 展陈模式：封面朝外立在架上 -->
@@ -368,6 +388,7 @@ const activeId = ref(null)
 const menuId = ref(null)
 const dragId = ref(null)
 const dragOverIdx = ref(-1)
+const dragOverTarget = ref(null)
 const dragDelta = ref({ x: 0, y: 0 })
 const dragSlotW = ref(40)
 const importing = ref(false)
@@ -442,6 +463,8 @@ function mapServerBook(row) {
     fileName: row.fileName || '',
     fileSize: row.fileSize || 0,
     createdAt: row.createTime ? new Date(row.createTime).getTime() : Date.now(),
+    shelfRow: Number.isFinite(Number(row.shelfRow)) ? Number(row.shelfRow) : 0,
+    shelfX: Number.isFinite(Number(row.shelfX)) ? Number(row.shelfX) : 0,
     sortIndex: row.sortIndex ?? 0,
     stance: row.stance || 'upright',
     createBy: row.createBy || '',
@@ -628,25 +651,342 @@ function cancelLongPress() {
   document.body.classList.remove('shelf-dragging')
 }
 
-function dropIndexFromPointer(clientX) {
-  const row = document.querySelector('.shelf-scene.upright .shelf-row')
-  if (!row) return 0
-  // 用布局坐标（offsetLeft），避开 transform 让位后的视觉矩形抖动
-  const xInRow = clientX - row.getBoundingClientRect().left + row.scrollLeft
-  const nodes = [...row.querySelectorAll('.book')]
-  if (!nodes.length) {
-    return Math.max(0, userBooks.value.findIndex((b) => b.id === dragId.value))
-  }
-  for (let i = 0; i < nodes.length; i++) {
-    const el = nodes[i]
-    if (el.dataset.bookId === dragId.value) continue
-    const mid = el.offsetLeft + el.offsetWidth / 2
-    if (xInRow < mid) {
-      const idx = userBooks.value.findIndex((b) => b.id === el.dataset.bookId)
-      return idx < 0 ? i : idx
+/** 拖放到哪一层、层内水平像素位置（可落到右侧空白） */
+function dropTargetFromPointer(clientX, clientY = 0) {
+  const blocks = [
+    ...document.querySelectorAll('.shelf-scene.upright .upright-block')
+  ]
+  if (!blocks.length) return { shelfRow: 0, shelfX: 16 }
+  let best = blocks[0]
+  let bestDist = Infinity
+  for (const block of blocks) {
+    const box = block.getBoundingClientRect()
+    const midY = (box.top + box.bottom) / 2
+    const d = Math.abs((clientY || midY) - midY)
+    if (d < bestDist) {
+      bestDist = d
+      best = block
     }
   }
-  return userBooks.value.length - 1
+  const shelfRow = Math.max(0, Number(best.dataset.shelfRow) || 0)
+  const rowEl = best.querySelector('.shelf-row')
+  if (!rowEl) return { shelfRow, shelfX: 16 }
+  const rowBox = rowEl.getBoundingClientRect()
+  const bookW = Math.max(12, dragSlotW.value || 40)
+  const grab = Math.max(0, Number(pressStart?.grabOffsetX) || bookW / 2)
+  let shelfX = Math.round(clientX - rowBox.left + rowEl.scrollLeft - grab)
+  const maxX = Math.max(8, Math.floor(rowBox.width - bookW - 8))
+  shelfX = Math.max(8, Math.min(shelfX, maxX))
+  return { shelfRow, shelfX }
+}
+
+function rebuildBooksByShelf(list) {
+  const byRow = new Map()
+  for (const b of list) {
+    const r = Math.max(0, Number(b.shelfRow) || 0)
+    if (!byRow.has(r)) byRow.set(r, [])
+    byRow.get(r).push(b)
+  }
+  let maxR = 2
+  for (const r of byRow.keys()) if (r > maxR) maxR = r
+  const next = []
+  for (let r = 0; r <= maxR; r++) {
+    const row = byRow.get(r) || []
+    row.sort(
+      (a, b) =>
+        (Number(a.shelfX) || 0) - (Number(b.shelfX) || 0) ||
+        (Number(a.sortIndex) || 0) - (Number(b.sortIndex) || 0)
+    )
+    row.forEach((b, i) => {
+      b.shelfRow = r
+      b.shelfX = Math.max(0, Number(b.shelfX) || 0)
+      b.sortIndex = i
+      next.push(b)
+    })
+  }
+  return next
+}
+
+function rowContentWidth(shelfRow = 0) {
+  const rowEl = document.querySelector(
+    `.shelf-scene.upright .upright-block[data-shelf-row="${shelfRow}"] .shelf-row`
+  )
+  const w = rowEl?.getBoundingClientRect()?.width
+  if (w && w > 120) return w
+  return Math.max(200, uprightShelfWidth.value || 960)
+}
+
+function bookFootprint(book) {
+  return Math.max(12, estimateUprightSlot(book))
+}
+
+/** 在同层其他书之间，找最接近目标且不重叠的水平位置 */
+function findNearestFreeX(desiredX, width, others, rowWidth) {
+  const minX = 8
+  const maxX = Math.max(minX, Math.floor(rowWidth - width - 8))
+  const target = Math.max(minX, Math.min(Math.round(desiredX), maxX))
+  const occupied = others
+    .map((b) => {
+      const L = Math.max(0, Number(b.shelfX) || 0)
+      return { L, R: L + bookFootprint(b) }
+    })
+    .sort((a, b) => a.L - b.L)
+
+  const collides = (x) => {
+    const r = x + width
+    for (const o of occupied) {
+      if (x < o.R && r > o.L) return true
+    }
+    return false
+  }
+  if (!collides(target)) return target
+
+  const gaps = []
+  let cursor = minX
+  for (const o of occupied) {
+    const gapEnd = o.L - width
+    if (gapEnd >= cursor) gaps.push([cursor, gapEnd])
+    cursor = Math.max(cursor, o.R)
+  }
+  if (maxX >= cursor) gaps.push([cursor, maxX])
+
+  let best = null
+  let bestDist = Infinity
+  for (const [gs, ge] of gaps) {
+    if (ge < gs) continue
+    const clamped = Math.max(gs, Math.min(target, ge))
+    const dist = Math.abs(clamped - target)
+    if (dist < bestDist) {
+      bestDist = dist
+      best = clamped
+    }
+  }
+  // 没有够大的空隙：贴在最右一本后面（后续 resolve 再处理溢出）
+  if (best == null) {
+    const last = occupied[occupied.length - 1]
+    return last ? Math.max(minX, last.R) : target
+  }
+  return best
+}
+
+/**
+ * 同层从左到右消除重叠（必要时整层紧凑重排）。
+ * preferId：同位冲突时优先保住这本（拖动落点），其余往右推。
+ */
+function resolveRowOverlaps(
+  list,
+  shelfRow,
+  rowWidth = rowContentWidth(shelfRow),
+  preferId = null
+) {
+  const row = list
+    .filter((b) => Math.max(0, Number(b.shelfRow) || 0) === shelfRow)
+    .sort((a, b) => {
+      const dx = (Number(a.shelfX) || 0) - (Number(b.shelfX) || 0)
+      if (Math.abs(dx) > 1) return dx
+      if (preferId) {
+        if (a.id === preferId) return -1
+        if (b.id === preferId) return 1
+      }
+      return String(a.id).localeCompare(String(b.id))
+    })
+  let cursor = 8
+  for (const b of row) {
+    const x = Math.max(Number(b.shelfX) || 0, cursor)
+    b.shelfX = x
+    cursor = x + bookFootprint(b)
+  }
+  const last = row[row.length - 1]
+  if (last) {
+    const right = (Number(last.shelfX) || 0) + bookFootprint(last)
+    if (right > rowWidth - 8) {
+      let x = 8
+      for (const b of row) {
+        b.shelfX = x
+        x += bookFootprint(b)
+      }
+    }
+  }
+}
+
+function resolveAllRowOverlaps(list) {
+  const rows = new Set(
+    list.map((b) => Math.max(0, Number(b.shelfRow) || 0))
+  )
+  for (const r of rows) resolveRowOverlaps(list, r)
+  return list
+}
+
+/** 旧数据无 shelfX 时，按原排序从左起铺开，便于自由拖放到右侧空白 */
+function packMissingShelfX(list) {
+  const copies = list.map((b) => ({ ...b }))
+  const byRow = new Map()
+  for (const b of copies) {
+    const r = Math.max(0, Number(b.shelfRow) || 0)
+    if (!byRow.has(r)) byRow.set(r, [])
+    byRow.get(r).push(b)
+  }
+  for (const row of byRow.values()) {
+    row.sort(
+      (a, b) =>
+        (Number(a.sortIndex) || 0) - (Number(b.sortIndex) || 0) ||
+        String(a.id).localeCompare(String(b.id))
+    )
+    const allUnset = row.every((b) => !Number(b.shelfX))
+    if (!allUnset) continue
+    let x = 16
+    for (const b of row) {
+      b.shelfX = x
+      x += bookFootprint(b)
+    }
+  }
+  resolveAllRowOverlaps(copies)
+  return rebuildBooksByShelf(copies)
+}
+
+/** 按最终顺序写回 shelfX：插入点前的书保持原位，插入本及右侧依次推开 */
+function layoutRowByOrder(rowOrdered, insertIdx, rowWidth) {
+  if (!rowOrdered.length) return
+  const idx = Math.max(0, Math.min(insertIdx, rowOrdered.length - 1))
+  const before = rowOrdered.slice(0, idx)
+  const inserted = rowOrdered[idx]
+  const after = rowOrdered.slice(idx + 1)
+
+  let x = 16
+  if (before.length) {
+    for (const b of before) {
+      b.shelfX = Math.max(8, Number(b.shelfX) || 0)
+    }
+    const prev = before[before.length - 1]
+    x = (Number(prev.shelfX) || 0) + bookFootprint(prev)
+  }
+  inserted.shelfX = x
+  x += bookFootprint(inserted)
+  for (const b of after) {
+    const bx = Math.max(8, Number(b.shelfX) || 0)
+    if (bx < x) {
+      b.shelfX = x
+      x += bookFootprint(b)
+    } else {
+      x = bx + bookFootprint(b)
+    }
+  }
+  resolveRowOverlaps(rowOrdered, Number(inserted.shelfRow) || 0, rowWidth, inserted.id)
+}
+
+function applyShelfDrop(fromId, target) {
+  if (!fromId || !target) return null
+  const list = userBooks.value.map((b) => ({ ...b }))
+  const item = list.find((b) => b.id === fromId)
+  if (!item) return null
+  const shelfRow = Math.max(0, Number(target.shelfRow) || 0)
+  const oldRow = Math.max(0, Number(item.shelfRow) || 0)
+  const rowWidth = rowContentWidth(shelfRow)
+  const w = bookFootprint(item)
+  const maxX = Math.max(8, Math.floor(rowWidth - w - 8))
+  const desiredX = Math.max(8, Math.min(Math.round(Number(target.shelfX) || 0), maxX))
+  const centerX = desiredX + w / 2
+
+  // 目标层其余书（已排除自己），按位置排序 —— 与旧版 at 插入一致
+  const others = list
+    .filter(
+      (b) =>
+        b.id !== fromId && Math.max(0, Number(b.shelfRow) || 0) === shelfRow
+    )
+    .sort(
+      (a, b) =>
+        (Number(a.shelfX) || 0) - (Number(b.shelfX) || 0) ||
+        (Number(a.sortIndex) || 0) - (Number(b.sortIndex) || 0)
+    )
+
+  let at = others.length
+  for (let i = 0; i < others.length; i++) {
+    const L = Number(others[i].shelfX) || 0
+    const mid = L + bookFootprint(others[i]) / 2
+    if (centerX < mid) {
+      at = i
+      break
+    }
+  }
+
+  // 旧序（同层）用于判断是否空操作
+  const oldRowOrdered = list
+    .filter((b) => Math.max(0, Number(b.shelfRow) || 0) === oldRow)
+    .sort(
+      (a, b) =>
+        (Number(a.shelfX) || 0) - (Number(b.shelfX) || 0) ||
+        (Number(a.sortIndex) || 0) - (Number(b.sortIndex) || 0)
+    )
+  const oldIdx = oldRowOrdered.findIndex((b) => b.id === fromId)
+
+  // 落在最后一本右侧空白：自由放置，不挤进书堆
+  const last = others[others.length - 1]
+  const lastRight = last
+    ? (Number(last.shelfX) || 0) + bookFootprint(last)
+    : 8
+  const emptyRight = !others.length || desiredX >= lastRight + 2
+
+  if (emptyRight) {
+    if (
+      oldRow === shelfRow &&
+      Math.abs((Number(item.shelfX) || 0) - desiredX) < 3
+    ) {
+      return null
+    }
+    item.shelfRow = shelfRow
+    item.shelfX = desiredX
+    resolveRowOverlaps(list, shelfRow, rowWidth, fromId)
+    if (oldRow !== shelfRow) {
+      resolveRowOverlaps(list, oldRow, rowContentWidth(oldRow))
+    }
+    return rebuildBooksByShelf(list)
+  }
+
+  // 插到 at：与旧版一样按顺序插入（不是交换）
+  if (oldRow === shelfRow && oldIdx === at) return null
+
+  item.shelfRow = shelfRow
+  const rowOrdered = [...others]
+  rowOrdered.splice(at, 0, item)
+  layoutRowByOrder(rowOrdered, at, rowWidth)
+  if (oldRow !== shelfRow) {
+    resolveRowOverlaps(list, oldRow, rowContentWidth(oldRow))
+  }
+  return rebuildBooksByShelf(list)
+}
+
+function booksOnSameRow(book, list = userBooks.value) {
+  const row = Math.max(0, Number(book?.shelfRow) || 0)
+  return list
+    .filter((b) => Math.max(0, Number(b.shelfRow) || 0) === row)
+    .slice()
+    .sort(
+      (a, b) =>
+        (Number(a.shelfX) || 0) - (Number(b.shelfX) || 0) ||
+        (Number(a.sortIndex) || 0) - (Number(b.sortIndex) || 0)
+    )
+}
+
+function spatialNeighbors(book, list = userBooks.value) {
+  const row = booksOnSameRow(book, list)
+  const i = row.findIndex((b) => b.id === book.id)
+  return {
+    prev: i > 0 ? row[i - 1] : null,
+    next: i >= 0 && i < row.length - 1 ? row[i + 1] : null,
+    indexInRow: i,
+    row
+  }
+}
+
+function persistShelfLayout(list) {
+  return sortSimBooks(
+    list.map((b) => ({
+      bookId: b.bookId,
+      sortIndex: b.sortIndex,
+      shelfRow: b.shelfRow,
+      shelfX: b.shelfX
+    }))
+  )
 }
 
 async function openReader(book) {
@@ -696,7 +1036,14 @@ function onBookPointerDown(e, book, idx) {
   cancelLongPress()
   pressMoved = false
   lastPointer = { x: e.clientX, y: e.clientY }
-  pressStart = { x: e.clientX, y: e.clientY, id: book.id, idx, book }
+  pressStart = {
+    x: e.clientX,
+    y: e.clientY,
+    id: book.id,
+    idx,
+    book,
+    grabOffsetX: 0
+  }
   // 多选模式：短按勾选，不进入拖拽
   if (!selectMode.value) {
     longPressTimer = window.setTimeout(() => {
@@ -707,11 +1054,20 @@ function onBookPointerDown(e, book, idx) {
       dragDelta.value = { x: 0, y: 0 }
       dragId.value = book.id
       dragOverIdx.value = idx
+      const node = document.querySelector(
+        `.shelf-scene.upright [data-book-id="${book.id}"]`
+      )
+      const rect = node?.getBoundingClientRect()
+      dragSlotW.value = rect ? rect.width : 40
+      pressStart.grabOffsetX = rect
+        ? Math.max(0, lastPointer.x - rect.left)
+        : dragSlotW.value / 2
+      dragOverTarget.value = {
+        shelfRow: Number(book.shelfRow) || 0,
+        shelfX: Number(book.shelfX) || 16
+      }
       menuId.value = null
       activeId.value = book.id
-      const row = document.querySelector('.shelf-scene.upright .shelf-row')
-      const node = row?.querySelector(`[data-book-id="${book.id}"]`)
-      dragSlotW.value = node ? node.getBoundingClientRect().width : 40
       document.body.classList.add('shelf-dragging')
     }, LONG_PRESS_MS)
   }
@@ -737,33 +1093,26 @@ function onPressMove(e) {
     x: e.clientX - pressStart.x,
     y: e.clientY - pressStart.y
   }
-  dragOverIdx.value = dropIndexFromPointer(e.clientX)
+  dragOverTarget.value = dropTargetFromPointer(e.clientX, e.clientY)
 }
 
 async function onPressUp() {
   const wasDragging = !!dragId.value
   const fromId = dragId.value
-  const toIdx = dragOverIdx.value
-  const fromIdx = fromId ? userBooks.value.findIndex((b) => b.id === fromId) : -1
+  const target = dragOverTarget.value
   const clickBook = !wasDragging && !pressMoved && pressStart?.book ? pressStart.book : null
   const menuWasOpen = menuId.value === clickBook?.id
   dragId.value = null
   dragOverIdx.value = -1
+  dragOverTarget.value = null
   dragDelta.value = { x: 0, y: 0 }
   cancelLongPress()
   if (wasDragging) {
-    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return
-    const list = [...userBooks.value]
-    const [item] = list.splice(fromIdx, 1)
-    list.splice(toIdx, 0, item)
-    list.forEach((b, i) => {
-      b.sortIndex = i
-    })
+    const list = applyShelfDrop(fromId, target)
+    if (!list) return
     userBooks.value = list
     try {
-      await sortSimBooks(
-        list.map((b) => ({ bookId: b.bookId, sortIndex: b.sortIndex }))
-      )
+      await persistShelfLayout(list)
     } catch (err) {
       console.warn('persist order failed', err)
       ElMessage.error('排序保存失败')
@@ -794,12 +1143,20 @@ function isLeanSupport(book) {
 function leanAngleDeg(book, index) {
   const stance = bookStance(book)
   if (stance === 'leanLeft') {
-    const left = index > 0 ? books.value[index - 1] : null
+    const left =
+      mode.value === 'upright'
+        ? spatialNeighbors(book, books.value).prev
+        : index > 0
+          ? books.value[index - 1]
+          : null
     if (left && bookStance(left) === 'flat') return LEAN_DEG_ON_FLAT
     return LEAN_DEG
   }
   if (stance === 'leanRight') {
-    const right = books.value[index + 1]
+    const right =
+      mode.value === 'upright'
+        ? spatialNeighbors(book, books.value).next
+        : books.value[index + 1]
     if (right && bookStance(right) === 'flat') return LEAN_DEG_ON_FLAT
     return LEAN_DEG
   }
@@ -808,16 +1165,26 @@ function leanAngleDeg(book, index) {
 
 /**
  * 侧倾必须朝有依靠的一侧倒下（物理常识）：
- * - 左倾：左侧有书，或最左一本靠书架左端
- * - 右倾：右侧必须有书（行内左对齐时末本右侧仍是空位，不能当右墙）
+ * - 左倾：左侧有书，或贴近书架左端
+ * - 右倾：右侧必须有书（右侧空白不能当墙）
  */
 function canLeanLeftAt(idx, list) {
   if (idx < 0 || idx >= list.length) return false
+  if (mode.value === 'upright') {
+    const book = list[idx]
+    const { prev } = spatialNeighbors(book, list)
+    if (prev) return isLeanSupport(prev)
+    return (Number(book.shelfX) || 0) <= 24
+  }
   return idx === 0 || isLeanSupport(list[idx - 1])
 }
 
 function canLeanRightAt(idx, list) {
   if (idx < 0 || idx >= list.length) return false
+  if (mode.value === 'upright') {
+    const { next } = spatialNeighbors(list[idx], list)
+    return !!next && isLeanSupport(next)
+  }
   return isLeanSupport(list[idx + 1])
 }
 
@@ -865,6 +1232,18 @@ async function resolveUnstableLeans() {
       console.warn('resolve lean failed', e)
     }
   }
+  const layoutList = userBooks.value.map((b) => ({ ...b }))
+  const before = new Map(layoutList.map((b) => [b.id, Number(b.shelfX) || 0]))
+  resolveAllRowOverlaps(layoutList)
+  const rebuilt = rebuildBooksByShelf(layoutList)
+  userBooks.value = rebuilt
+  if (rebuilt.some((b) => (Number(b.shelfX) || 0) !== (before.get(b.id) || 0))) {
+    try {
+      await persistShelfLayout(rebuilt)
+    } catch (e) {
+      console.warn('persist after lean resolve failed', e)
+    }
+  }
 }
 
 async function setBookStance(book, stance) {
@@ -886,6 +1265,20 @@ async function setBookStance(book, stance) {
       console.warn('save stance failed', e)
       ElMessage.error('摆放保存失败')
     }
+    // 平躺/展陈变宽后推开邻书，避免重叠
+    const list = userBooks.value.map((b) => ({ ...b }))
+    const row = Math.max(0, Number(next.shelfRow) || 0)
+    const before = new Map(list.map((b) => [b.id, Number(b.shelfX) || 0]))
+    resolveRowOverlaps(list, row)
+    const rebuilt = rebuildBooksByShelf(list)
+    userBooks.value = rebuilt
+    if (rebuilt.some((b) => (Number(b.shelfX) || 0) !== (before.get(b.id) || 0))) {
+      try {
+        await persistShelfLayout(rebuilt)
+      } catch (e) {
+        console.warn('persist after stance failed', e)
+      }
+    }
   }
   await resolveUnstableLeans()
 }
@@ -899,31 +1292,41 @@ function onRowLeave() {
   }, 160)
 }
 
-function onShowcaseResize() {
-  measureShowcasePerRow()
+function onShelfResize() {
+  measureShelfLayout()
 }
 
 onMounted(async () => {
   // 避免布局 overflow:hidden 裁切书上方摆放气泡
   document.querySelector('.app-main')?.classList.add('shelf-overflow')
-  window.addEventListener('resize', onShowcaseResize)
+  window.addEventListener('resize', onShelfResize)
   try {
     const res = await listSimBooks()
     const rows = Array.isArray(res.data) ? res.data : []
-    userBooks.value = rows.map(mapServerBook).filter(Boolean)
+    const mapped = rows.map(mapServerBook).filter(Boolean)
+    const beforeX = new Map(mapped.map((b) => [b.id, Number(b.shelfX) || 0]))
+    const packed = packMissingShelfX(mapped)
+    userBooks.value = packed
+    if (packed.some((b) => (Number(b.shelfX) || 0) !== (beforeX.get(b.id) || 0))) {
+      try {
+        await persistShelfLayout(packed)
+      } catch (err) {
+        console.warn('persist shelfX failed', err)
+      }
+    }
     await resolveUnstableLeans()
   } catch (e) {
     console.warn('load bookshelf failed', e)
     ElMessage.error(e?.message || '加载书架失败')
   }
   await nextTick()
-  measureShowcasePerRow()
+  measureShelfLayout()
 })
 
 onUnmounted(() => {
   if (leaveTimer) clearTimeout(leaveTimer)
   cancelLongPress()
-  window.removeEventListener('resize', onShowcaseResize)
+  window.removeEventListener('resize', onShelfResize)
   document.querySelector('.app-main')?.classList.remove('shelf-overflow')
 })
 
@@ -932,9 +1335,7 @@ function setMode(next) {
   localStorage.setItem('sim-shelf-mode', next)
   activeId.value = null
   menuId.value = null
-  if (next === 'showcase') {
-    nextTick(() => measureShowcasePerRow())
-  }
+  nextTick(() => measureShelfLayout())
 }
 
 function coverUrl(book) {
@@ -961,6 +1362,8 @@ function leanTipX(book, index) {
 function leanGapAfter(book, index) {
   const next = books.value[index + 1]
   if (!next) return 1
+  // 跨层不是并排邻书，不必为侧倾预留间距
+  if (mode.value === 'upright' && !sameUprightRow(index, index + 1)) return 1
   const a = bookStance(book)
   const b = bookStance(next)
   const tipA = leanTipX(book, index)
@@ -1058,10 +1461,15 @@ function bookCssVars(book, index = 0) {
     '--drag-y': '0px',
     '--shift-x': '0px'
   }
+  if (mode.value === 'upright') {
+    vars['--shelf-x'] = Math.max(0, Number(book.shelfX) || 16) + 'px'
+    vars['--lean-gap'] = '0px'
+    vars['--shift-x'] = '0px'
+  }
   if (dragId.value === book.id) {
     vars['--drag-x'] = dragDelta.value.x + 'px'
     vars['--drag-y'] = dragDelta.value.y + 'px'
-  } else if (dragId.value) {
+  } else if (dragId.value && mode.value !== 'upright') {
     const fromIdx = userBooks.value.findIndex((b) => b.id === dragId.value)
     const toIdx = dragOverIdx.value
     const gap = dragSlotW.value + 6
@@ -1089,6 +1497,17 @@ function coverCssVars(book) {
 
 /** 展陈每排本数：按货架可用宽度估算，避免写死 6 本导致明明空着也掉到下一层 */
 const showcasePerRow = ref(8)
+/** 竖立模式可用搁板宽度（随窗口变化） */
+const uprightShelfWidth = ref(960)
+
+function estimateUprightSlot(book) {
+  const stance = bookStance(book)
+  if (stance === 'flat') return Math.max(48, Number(book.spineHeight) || 160) + 6
+  if (stance === 'showcase') {
+    return Math.max(72, Math.round((Number(book.spineHeight) || 160) * 0.68)) + 8
+  }
+  return Math.max(14, Number(book.spineWidth) || 18) + 4
+}
 
 function measureShowcasePerRow() {
   const scene = document.querySelector('.shelf-scene.showcase')
@@ -1100,6 +1519,21 @@ function measureShowcasePerRow() {
   showcasePerRow.value = Math.max(4, Math.floor((w - 8) / slot))
 }
 
+function measureUprightShelfWidth() {
+  const scene =
+    document.querySelector('.shelf-scene.upright') ||
+    document.querySelector('.cmbok-shelf')
+  if (!scene) return
+  const w = scene.clientWidth || 0
+  if (w < 200) return
+  uprightShelfWidth.value = w
+}
+
+function measureShelfLayout() {
+  measureShowcasePerRow()
+  measureUprightShelfWidth()
+}
+
 const showcaseRows = computed(() => {
   const n = Math.max(1, showcasePerRow.value)
   const rows = []
@@ -1107,6 +1541,37 @@ const showcaseRows = computed(() => {
   for (let i = 0; i < list.length; i += n) rows.push(list.slice(i, i + n))
   return rows
 })
+
+/** 竖立：按图书自己的 shelfRow 分层（可拖到空层）；默认三层搁板 */
+const uprightRows = computed(() => {
+  const list = books.value
+  let maxR = 2
+  for (const b of list) {
+    const r = Math.max(0, Number(b.shelfRow) || 0)
+    if (r > maxR) maxR = r
+  }
+  const rows = []
+  for (let r = 0; r <= maxR; r++) {
+    const cells = []
+    list.forEach((book, index) => {
+      if ((Number(book.shelfRow) || 0) === r) cells.push({ book, index })
+    })
+    cells.sort(
+      (a, b) =>
+        (Number(a.book.shelfX) || 0) - (Number(b.book.shelfX) || 0) ||
+        (a.book.sortIndex ?? a.index) - (b.book.sortIndex ?? b.index)
+    )
+    rows.push(cells)
+  }
+  return rows
+})
+
+function sameUprightRow(a, b) {
+  const ba = books.value[a]
+  const bb = books.value[b]
+  if (!ba || !bb) return false
+  return Math.max(0, Number(ba.shelfRow) || 0) === Math.max(0, Number(bb.shelfRow) || 0)
+}
 
 function triggerImport() {
   if (importing.value) return
@@ -1166,17 +1631,36 @@ async function onFilesPicked(e) {
         fd.append('textLight', localMeta.textLight ? 'true' : 'false')
         fd.append('spineVersion', String(localMeta.spineVersion || 9))
         fd.append('stance', 'upright')
+        fd.append('shelfRow', '0')
+        const row0 = userBooks.value.filter((b) => (Number(b.shelfRow) || 0) === 0)
+        let nextX = 16
+        for (const b of row0) {
+          nextX = Math.max(nextX, (Number(b.shelfX) || 0) + bookFootprint(b))
+        }
+        const provisional = {
+          spineWidth: localMeta.spineWidth || 18,
+          spineHeight: localMeta.spineHeight || 160,
+          stance: 'upright'
+        }
+        nextX = findNearestFreeX(
+          nextX,
+          bookFootprint(provisional),
+          row0,
+          rowContentWidth(0)
+        )
+        fd.append('shelfX', String(nextX))
         if (localMeta.spineColors?.length) {
           fd.append('spineColors', JSON.stringify(localMeta.spineColors))
         }
         const res = await uploadSimBook(fd, { showActionLoading: false })
         const mapped = mapServerBook(res.data)
         if (!mapped) throw new Error('上传成功但未返回图书信息')
-        const rest = userBooks.value.map((b, idx) => ({
-          ...b,
-          sortIndex: idx + 1
-        }))
-        userBooks.value = [mapped, ...rest]
+        mapped.shelfRow = 0
+        mapped.shelfX = nextX
+        mapped.sortIndex = row0.length
+        const nextList = [mapped, ...userBooks.value.map((b) => ({ ...b }))]
+        resolveRowOverlaps(nextList, 0)
+        userBooks.value = rebuildBooksByShelf(nextList)
         imported++
       } catch (err) {
         console.warn('import failed', file.name, err)
@@ -1449,6 +1933,13 @@ function ownerHint(book) {
   position: relative;
 }
 
+/* 竖立：三层等高，铺满可视区大致位置 */
+.shelf-scene.upright {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - 220px);
+}
+
 .shelf-row,
 .shelf-row-3d {
   position: relative;
@@ -1462,6 +1953,31 @@ function ownerHint(book) {
   padding: 96px 16px 0;
   /* 不要在行上设 perspective，否则子项按 3D 深度排序，z-index 失效 */
   overflow: visible;
+}
+
+.shelf-scene.upright .upright-block {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.shelf-scene.upright .upright-block .shelf-row {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  padding-top: 48px;
+  padding-left: 0;
+  padding-right: 0;
+  box-sizing: border-box;
+}
+
+/* 竖立自由摆放：按 shelfX 绝对定位，可留在右侧空白 */
+.shelf-scene.upright .book {
+  position: absolute;
+  left: var(--shelf-x, 16px);
+  bottom: 0;
+  margin-right: 0;
 }
 
 /* ========== 纯净竖立：Cmbok 立体书块 SimulationPullOut ========== */
@@ -2143,6 +2659,27 @@ function ownerHint(book) {
   background:
     linear-gradient(180deg, rgba(40, 40, 55, 0.1), transparent 68%),
     radial-gradient(55% 110% at 40% 0%, rgba(40, 40, 55, 0.12), transparent 70%);
+}
+
+/* ========== 竖立多层搁板 ========== */
+.upright-block + .upright-block {
+  margin-top: 8px;
+}
+
+.shelf-scene.upright .upright-block .shelf-board {
+  flex: 0 0 auto;
+}
+
+.shelf-scene.upright .upright-block.drop-hover {
+  background: linear-gradient(
+    180deg,
+    rgba(90, 120, 200, 0.06),
+    rgba(90, 120, 200, 0.02) 70%,
+    transparent
+  );
+  outline: 1px dashed rgba(90, 120, 200, 0.35);
+  outline-offset: -4px;
+  border-radius: 8px;
 }
 
 /* ========== 展陈模式 ========== */

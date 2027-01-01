@@ -36,7 +36,10 @@ public class BizSimBookServiceImpl extends ServiceImpl<BizSimBookMapper, BizSimB
         if (!superAdmin) {
             q.eq(BizSimBook::getCreateBy, username);
         }
-        q.orderByAsc(BizSimBook::getSortIndex).orderByAsc(BizSimBook::getBookId);
+        q.orderByAsc(BizSimBook::getShelfRow)
+                .orderByAsc(BizSimBook::getShelfX)
+                .orderByAsc(BizSimBook::getSortIndex)
+                .orderByAsc(BizSimBook::getBookId);
         return list(q);
     }
 
@@ -90,6 +93,8 @@ public class BizSimBookServiceImpl extends ServiceImpl<BizSimBookMapper, BizSimB
         book.setTextLight(parseBool(meta == null ? null : meta.get("textLight"), false));
         book.setSpineVersion(parseInt(meta == null ? null : meta.get("spineVersion"), 9));
         book.setStance(normalizeStance(meta == null ? null : meta.get("stance")));
+        book.setShelfRow(Math.max(0, parseInt(meta == null ? null : meta.get("shelfRow"), 0)));
+        book.setShelfX(Math.max(0, parseInt(meta == null ? null : meta.get("shelfX"), 0)));
         book.setSortIndex(0);
         book.setCreateBy(username);
         book.setCreateTime(now);
@@ -102,9 +107,10 @@ public class BizSimBookServiceImpl extends ServiceImpl<BizSimBookMapper, BizSimB
         book.setSpineUrl("");
         save(book);
 
-        // 同账号其余书 sort_index +1，新书置顶
+        // 同一搁板层其余书 sort_index +1，新书置顶该层
         List<BizSimBook> rest = list(new LambdaQueryWrapper<BizSimBook>()
                 .eq(BizSimBook::getCreateBy, username)
+                .eq(BizSimBook::getShelfRow, book.getShelfRow())
                 .ne(BizSimBook::getBookId, book.getBookId())
                 .orderByAsc(BizSimBook::getSortIndex));
         for (int i = 0; i < rest.size(); i++) {
@@ -202,6 +208,20 @@ public class BizSimBookServiceImpl extends ServiceImpl<BizSimBookMapper, BizSimB
                 sortIndex = Integer.parseInt(String.valueOf(item.get("sortIndex")));
             }
             book.setSortIndex(sortIndex);
+            if (item.get("shelfRow") != null && StringUtils.isNotEmpty(String.valueOf(item.get("shelfRow")))) {
+                try {
+                    book.setShelfRow(Math.max(0, Integer.parseInt(String.valueOf(item.get("shelfRow")))));
+                } catch (Exception ignored) {
+                    // keep existing
+                }
+            }
+            if (item.get("shelfX") != null && StringUtils.isNotEmpty(String.valueOf(item.get("shelfX")))) {
+                try {
+                    book.setShelfX(Math.max(0, Integer.parseInt(String.valueOf(item.get("shelfX")))));
+                } catch (Exception ignored) {
+                    // keep existing
+                }
+            }
             book.setUpdateBy(username);
             book.setUpdateTime(now);
             updateById(book);

@@ -71,7 +71,9 @@ public class BizSimBookController extends BaseController {
                              @RequestParam(value = "spineHeight", required = false) String spineHeight,
                              @RequestParam(value = "textLight", required = false) String textLight,
                              @RequestParam(value = "spineVersion", required = false) String spineVersion,
-                             @RequestParam(value = "stance", required = false) String stance) throws Exception {
+                             @RequestParam(value = "stance", required = false) String stance,
+                             @RequestParam(value = "shelfRow", required = false) String shelfRow,
+                             @RequestParam(value = "shelfX", required = false) String shelfX) throws Exception {
         String username = requireUser();
         Map<String, String> meta = new HashMap<String, String>();
         if (title != null) meta.put("title", title);
@@ -83,6 +85,8 @@ public class BizSimBookController extends BaseController {
         if (textLight != null) meta.put("textLight", textLight);
         if (spineVersion != null) meta.put("spineVersion", spineVersion);
         if (stance != null) meta.put("stance", stance);
+        if (shelfRow != null) meta.put("shelfRow", shelfRow);
+        if (shelfX != null) meta.put("shelfX", shelfX);
         return success(bookService.uploadBook(file, cover, spine, meta, username));
     }
 

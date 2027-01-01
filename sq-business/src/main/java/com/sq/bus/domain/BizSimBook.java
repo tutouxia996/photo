@@ -51,6 +51,12 @@ public class BizSimBook implements Serializable {
 
     private String stance;
 
+    /** 搁板层，从 0 起 */
+    private Integer shelfRow;
+
+    /** 同层水平位置（像素，相对搁板左侧） */
+    private Integer shelfX;
+
     private Integer sortIndex;
 
     /** 阅读引擎：pdf / txt / foliate / image */
