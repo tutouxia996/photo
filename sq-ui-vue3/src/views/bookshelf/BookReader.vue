@@ -6,6 +6,7 @@
       tabindex="0"
       ref="rootRef"
       @keydown="onKey"
+      @wheel="onWheel"
     >
       <div class="reader-stage" ref="stageRef">
         <div v-if="loading" class="reader-status overlay">正在打开…</div>
@@ -107,7 +108,7 @@
           type="button"
           class="corner-btn page"
           :disabled="prevDisabled"
-          title="上一页"
+          title="上一页（滚轮向上）"
           @click="goPrev"
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -131,7 +132,7 @@
           type="button"
           class="corner-btn page"
           :disabled="nextDisabled"
-          title="下一页"
+          title="下一页（滚轮向下）"
           @click="goNext"
         >
           <span>下一页</span>
@@ -147,6 +148,45 @@
       <div v-if="!loading && !error && pageLabelText" class="page-chip">
         {{ pageLabelText }}
       </div>
+
+      <!-- 左缘热区：鼠标移入弹出目录 -->
+      <div
+        v-if="!loading && !error && tocSupported"
+        class="toc-edge"
+        title="目录"
+        @mouseenter="openTocPanel"
+      />
+      <aside
+        v-if="!loading && !error && tocSupported"
+        class="toc-drawer"
+        :class="{ open: tocOpen }"
+        @mouseenter="openTocPanel"
+        @mouseleave="scheduleCloseTocPanel"
+      >
+        <div class="toc-head">
+          <strong>目录</strong>
+          <span v-if="flatToc.length" class="toc-count">{{ flatToc.length }}</span>
+        </div>
+        <div v-if="!flatToc.length" class="toc-empty">本书暂无目录</div>
+        <div v-else class="toc-list" role="tree">
+          <button
+            v-for="row in flatToc"
+            :key="row.key"
+            type="button"
+            class="toc-item"
+            :class="{
+              active: isTocActive(row),
+              muted: !canJumpToc(row)
+            }"
+            :style="{ paddingLeft: 14 + row.depth * 14 + 'px' }"
+            :disabled="!canJumpToc(row)"
+            :title="row.label"
+            @click="onTocClick(row)"
+          >
+            {{ row.label }}
+          </button>
+        </div>
+      </aside>
     </div>
   </Teleport>
 </template>
@@ -168,6 +208,11 @@ const error = ref('')
 const engine = ref('')
 const page = ref(1)
 const pageCount = ref(0)
+const tocOpen = ref(false)
+const tocItems = ref([])
+const activeTocHref = ref('')
+const activeTocPage = ref(0)
+let tocCloseTimer = 0
 const fontStep = ref(Number(localStorage.getItem('sim-reader-font') || 2))
 const txtPages = ref([])
 const imageUrl = ref('')
@@ -197,6 +242,23 @@ const txtStyle = computed(() => ({
   fontSize: FONT_SIZES[fontStep.value] + 'px',
   lineHeight: '1.85'
 }))
+
+const tocSupported = computed(
+  () => engine.value === 'pdf' || engine.value === 'foliate'
+)
+
+const flatToc = computed(() => {
+  const out = []
+  const walk = (items) => {
+    if (!Array.isArray(items)) return
+    for (const it of items) {
+      out.push(it)
+      if (it.children?.length) walk(it.children)
+    }
+  }
+  walk(tocItems.value)
+  return out
+})
 
 /** 双页时当前对开的左右页码（封面为 封底|封面 = 2|1） */
 function getPdfSpreadPages(anchor) {
@@ -394,6 +456,238 @@ function onKey(e) {
   }
 }
 
+let wheelLockUntil = 0
+let wheelTurning = false
+const foliateWheelDocs = new WeakSet()
+
+/** 统一滚轮增量：兼容鼠标（line）与触控板（pixel） */
+function normalizeWheelDelta(e) {
+  let dy = Number(e.deltaY) || 0
+  let dx = Number(e.deltaX) || 0
+  // 0=pixel, 1=line, 2=page
+  if (e.deltaMode === 1) {
+    dy *= 24
+    dx *= 24
+  } else if (e.deltaMode === 2) {
+    dy *= 800
+    dx *= 800
+  }
+  // 部分鼠标驱动只给 wheelDelta
+  if (!dy && !dx && typeof e.wheelDelta === 'number') {
+    dy = -e.wheelDelta
+  }
+  return { dy, dx }
+}
+
+function openTocPanel() {
+  if (tocCloseTimer) {
+    window.clearTimeout(tocCloseTimer)
+    tocCloseTimer = 0
+  }
+  tocOpen.value = true
+}
+
+function scheduleCloseTocPanel() {
+  if (tocCloseTimer) window.clearTimeout(tocCloseTimer)
+  tocCloseTimer = window.setTimeout(() => {
+    tocOpen.value = false
+    tocCloseTimer = 0
+  }, 220)
+}
+
+function clearToc() {
+  tocOpen.value = false
+  tocItems.value = []
+  activeTocHref.value = ''
+  activeTocPage.value = 0
+  if (tocCloseTimer) {
+    window.clearTimeout(tocCloseTimer)
+    tocCloseTimer = 0
+  }
+}
+
+function normalizeTocTree(items, depth = 0, prefix = 'toc') {
+  if (!Array.isArray(items) || !items.length) return []
+  return items.map((it, i) => {
+    const label = String(it.label || it.title || '未命名').trim() || '未命名'
+    const children = normalizeTocTree(
+      it.subitems || it.items || it.children || [],
+      depth + 1,
+      `${prefix}-${i}`
+    )
+    const pageNo = Number(it.page)
+    return {
+      key: `${prefix}-${i}-${label}`,
+      label,
+      href: it.href || null,
+      page: Number.isFinite(pageNo) && pageNo > 0 ? pageNo : null,
+      depth,
+      children
+    }
+  })
+}
+
+async function resolvePdfDestToPage(dest) {
+  if (!pdfDoc || dest == null) return null
+  let explicit = dest
+  if (typeof dest === 'string') {
+    explicit = await pdfDoc.getDestination(dest)
+  }
+  if (!Array.isArray(explicit) || !explicit.length) return null
+  const pageRef = explicit[0]
+  if (typeof pageRef === 'number') return Math.max(1, pageRef + 1)
+  const pageIndex = await pdfDoc.getPageIndex(pageRef)
+  return Math.max(1, (pageIndex | 0) + 1)
+}
+
+async function mapPdfOutline(items, depth = 0, prefix = 'pdf') {
+  if (!Array.isArray(items) || !items.length) return []
+  const out = []
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]
+    const label = String(it?.title || '未命名').trim() || '未命名'
+    let pageNo = null
+    try {
+      pageNo = await resolvePdfDestToPage(it.dest)
+    } catch {
+      pageNo = null
+    }
+    out.push({
+      key: `${prefix}-${i}-${label}`,
+      label,
+      href: null,
+      page: pageNo,
+      depth,
+      children: await mapPdfOutline(it.items || [], depth + 1, `${prefix}-${i}`)
+    })
+  }
+  return out
+}
+
+async function loadTocForEngine() {
+  tocItems.value = []
+  activeTocHref.value = ''
+  activeTocPage.value = 0
+  try {
+    if (engine.value === 'foliate' && foliateView?.book?.toc) {
+      tocItems.value = normalizeTocTree(foliateView.book.toc)
+      return
+    }
+    if (engine.value === 'pdf' && pdfDoc) {
+      const outline = await pdfDoc.getOutline()
+      tocItems.value = await mapPdfOutline(outline || [])
+    }
+  } catch (e) {
+    console.warn('load toc failed', e)
+    tocItems.value = []
+  }
+}
+
+function canJumpToc(row) {
+  if (!row) return false
+  if (engine.value === 'foliate') return !!row.href
+  if (engine.value === 'pdf') return !!row.page
+  return false
+}
+
+function isTocActive(row) {
+  if (!row) return false
+  if (engine.value === 'foliate') {
+    return !!(row.href && activeTocHref.value && row.href === activeTocHref.value)
+  }
+  if (engine.value === 'pdf') {
+    return !!(row.page && activeTocPage.value && row.page === activeTocPage.value)
+  }
+  return false
+}
+
+async function onTocClick(row) {
+  if (!canJumpToc(row)) return
+  try {
+    if (engine.value === 'foliate' && foliateView) {
+      await foliateView.goTo(row.href)
+      activeTocHref.value = row.href || ''
+      saveProgress()
+      return
+    }
+    if (engine.value === 'pdf' && row.page) {
+      page.value = normalizePdfPage(row.page)
+      activeTocPage.value = page.value
+      await renderPdfSpread(page.value)
+      saveProgress()
+    }
+  } catch (e) {
+    console.warn('toc jump failed', e)
+  }
+}
+
+function isWheelOverToc(e) {
+  if (tocOpen.value && typeof e.clientX === 'number' && e.clientX <= 330) {
+    // 目录展开时，左侧区域优先给目录滚动
+    const el =
+      typeof document.elementFromPoint === 'function'
+        ? document.elementFromPoint(e.clientX, e.clientY)
+        : null
+    if (el?.closest?.('.toc-drawer, .toc-edge')) return true
+  }
+  const path =
+    typeof e.composedPath === 'function' ? e.composedPath() : null
+  if (Array.isArray(path)) {
+    return path.some(
+      (n) =>
+        n &&
+        n.classList &&
+        (n.classList.contains('toc-drawer') || n.classList.contains('toc-list'))
+    )
+  }
+  const t = e.target
+  return !!(t && typeof t.closest === 'function' && t.closest('.toc-drawer'))
+}
+
+/** 滚轮翻页：向下下一页，向上上一页（触控板防抖） */
+async function onWheel(e) {
+  if (!props.open || loading.value || error.value) return
+  // 目录面板内保留原生滚动，不翻页、不 preventDefault
+  if (isWheelOverToc(e)) return
+  if (!(engine.value === 'pdf' || engine.value === 'txt' || engine.value === 'foliate')) {
+    return
+  }
+  const { dy, dx } = normalizeWheelDelta(e)
+  // 偏横向滑动时不翻页
+  if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 12) return
+  if (Math.abs(dy) < 2) return
+  const now = Date.now()
+  if (wheelTurning || now < wheelLockUntil) return
+  // 捕获阶段也拦掉，避免 foliate/浏览器默认滚动
+  if (typeof e.preventDefault === 'function') e.preventDefault()
+  if (typeof e.stopPropagation === 'function') e.stopPropagation()
+  wheelTurning = true
+  wheelLockUntil = now + 220
+  try {
+    if (dy > 0) await goNext()
+    else await goPrev()
+  } finally {
+    wheelTurning = false
+  }
+}
+
+function onWindowWheel(e) {
+  if (!props.open) return
+  onWheel(e)
+}
+
+/** EPUB iframe 内事件出不去，必须挂到章节 document 上 */
+function bindFoliateDocWheel(doc) {
+  if (!doc || foliateWheelDocs.has(doc)) return
+  const handler = (e) => onWheel(e)
+  try {
+    doc.addEventListener('wheel', handler, { capture: true, passive: false })
+    foliateWheelDocs.add(doc)
+  } catch (err) {
+    console.warn('bind foliate wheel failed', err)
+  }
+}
+
 function cycleFont() {
   fontStep.value = (fontStep.value + 1) % FONT_SIZES.length
   localStorage.setItem('sim-reader-font', String(fontStep.value))
@@ -445,6 +739,7 @@ async function goPrev() {
   if (page.value <= 1) return
   if (engine.value === 'pdf') {
     page.value = prevPdfAnchor(page.value)
+    activeTocPage.value = page.value
     await renderPdfSpread(page.value)
     saveProgress()
     return
@@ -461,6 +756,7 @@ async function goNext() {
   if (engine.value === 'pdf') {
     if (atLastPdfSpread.value) return
     page.value = nextPdfAnchor(page.value)
+    activeTocPage.value = page.value
     await renderPdfSpread(page.value)
     saveProgress()
     return
@@ -760,6 +1056,7 @@ async function destroyEngines() {
   txtPages.value = []
   lastFoliateCfi = ''
   foliatePageLabel.value = ''
+  clearToc()
 }
 
 function waitForRef(getter, tries = 30) {
@@ -839,6 +1136,8 @@ async function openBook() {
         Math.min(Math.max(1, saved?.page || 1), pageCount.value || 1)
       )
       await renderPdfSpread(page.value)
+      activeTocPage.value = page.value
+      await loadTocForEngine()
     } else if (ext === 'txt' || ext === 'rtf') {
       engine.value = 'txt'
       let text = await decodeTextBlob(blob)
@@ -948,7 +1247,9 @@ async function openWithFoliate(blob, book, saved, ext) {
 
   view.addEventListener('load', (e) => {
     try {
-      applyFoliateLayoutFix(e.detail?.doc)
+      const doc = e.detail?.doc
+      applyFoliateLayoutFix(doc)
+      bindFoliateDocWheel(doc)
       // 改样式后强制重算分栏，避免仍按旧高度裁切
       view.renderer?.render?.()
     } catch (err) {
@@ -958,6 +1259,7 @@ async function openWithFoliate(blob, book, saved, ext) {
   view.addEventListener('relocate', (e) => {
     const loc = e.detail || {}
     lastFoliateCfi = loc.cfi || ''
+    activeTocHref.value = loc.tocItem?.href || activeTocHref.value || ''
 
     // 优先用 EPUB 自带页码表；否则用 foliate 估算位置（按字数），再退回章节进度
     if (loc.pageItem?.label) {
@@ -1020,6 +1322,7 @@ async function openWithFoliate(blob, book, saved, ext) {
     lastLocation,
     showTextStart: !lastLocation
   })
+  await loadTocForEngine()
 }
 
 let resizeTimer = 0
@@ -1044,8 +1347,11 @@ watch(
         requestAnimationFrame(() => renderPdfSpread(page.value))
       }
       window.addEventListener('resize', onReaderResize)
+      // capture + 非 passive：foliate 内嵌文档也能滚轮翻页
+      window.addEventListener('wheel', onWindowWheel, { capture: true, passive: false })
     } else if (!isOpen) {
       window.removeEventListener('resize', onReaderResize)
+      window.removeEventListener('wheel', onWindowWheel, { capture: true })
       document.body.classList.remove('sim-reader-open')
       saveProgress({ immediate: true, force: true, emitParent: true })
       await destroyEngines()
@@ -1057,6 +1363,7 @@ watch(
 
 onUnmounted(() => {
   window.removeEventListener('resize', onReaderResize)
+  window.removeEventListener('wheel', onWindowWheel, { capture: true })
   if (resizeTimer) window.clearTimeout(resizeTimer)
   if (progressSaveTimer) window.clearTimeout(progressSaveTimer)
   document.body.classList.remove('sim-reader-open')
@@ -1094,6 +1401,109 @@ body.sim-reader-open {
   overflow: hidden;
 }
 
+.toc-edge {
+  position: absolute;
+  top: 64px;
+  left: 0;
+  bottom: 0;
+  z-index: 8;
+  width: 16px;
+  cursor: pointer;
+}
+
+.toc-drawer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  z-index: 9;
+  width: min(320px, 78vw);
+  display: flex;
+  flex-direction: column;
+  background: rgba(252, 251, 248, 0.97);
+  border-right: 1px solid rgba(28, 28, 30, 0.08);
+  box-shadow: 8px 0 28px rgba(20, 16, 8, 0.12);
+  transform: translateX(-105%);
+  transition: transform 0.22s ease;
+  pointer-events: none;
+
+  &.open {
+    transform: none;
+    pointer-events: auto;
+  }
+}
+
+.toc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 18px 16px 12px;
+  border-bottom: 1px solid rgba(28, 28, 30, 0.06);
+
+  strong {
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: 0.02em;
+  }
+}
+
+.toc-count {
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: rgba(28, 28, 30, 0.08);
+  color: #636366;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.toc-empty {
+  padding: 24px 16px;
+  color: #8e8e93;
+  font-size: 13px;
+}
+
+.toc-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 0 20px;
+  overscroll-behavior: contain;
+}
+
+.toc-item {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: #1c1c1e;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.45;
+  padding: 9px 16px 9px 14px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  &:hover:not(:disabled) {
+    background: rgba(28, 28, 30, 0.05);
+  }
+
+  &.active {
+    background: rgba(28, 28, 30, 0.08);
+    font-weight: 600;
+  }
+
+  &.muted,
+  &:disabled {
+    color: #8e8e93;
+    cursor: default;
+  }
+}
+
 .hover-zone {
   position: absolute;
   z-index: 5;
@@ -1123,6 +1533,7 @@ body.sim-reader-open {
   &.top-left {
     top: 0;
     left: 0;
+    z-index: 11;
     min-width: 140px;
     min-height: 72px;
     align-items: flex-start;
