@@ -69,6 +69,10 @@ public class ResourcesConfig implements WebMvcConfigurer {
         registry.addResourceHandler("/album/files/upload/**")
                 .addResourceLocations(toFileLocation(albumProperties.getUploadPath()))
                 .setCacheControl(albumCache);
+        // 仿真书架封面/书脊（原文走鉴权 /bookshelf/book/{id}/content）
+        registry.addResourceHandler("/album/files/bookshelf/**")
+                .addResourceLocations(toFileLocation(albumProperties.getLocalRoot() + "/bookshelf"))
+                .setCacheControl(albumCache);
     }
 
     private static String toFileLocation(String dir) {

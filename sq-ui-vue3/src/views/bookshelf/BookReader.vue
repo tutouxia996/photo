@@ -153,13 +153,15 @@
 
 <script setup>
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
-import { getLocalFile, isReadableExt } from './localStore'
+import { fetchSimBookContent, updateSimBookProgress } from '@/api/bookshelf/book'
+import { isReadableExt } from './localStore'
+import { blobValidate } from '@/utils/common.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
   book: { type: Object, default: null }
 })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'progress'])
 
 const loading = ref(false)
 const error = ref('')
@@ -277,15 +279,18 @@ function escapeHtml(s) {
 }
 
 function close() {
-  saveProgress()
+  saveProgress({ immediate: true, force: true, emitParent: true })
   emit('close')
 }
+
+let progressSaveTimer = 0
+let lastSyncedProgressKey = ''
 
 function progressStorageKey(id) {
   return `sim-reader-progress:${id}`
 }
 
-function loadProgress(id) {
+function loadLocalProgress(id) {
   try {
     return JSON.parse(localStorage.getItem(progressStorageKey(id)) || 'null')
   } catch {
@@ -293,15 +298,84 @@ function loadProgress(id) {
   }
 }
 
-function saveProgress() {
-  if (!progressKey || !props.book?.id) return
-  const payload = {
+/** 优先服务端进度，其次本机缓存 */
+function loadProgress(id, book) {
+  const local = loadLocalProgress(id)
+  const serverPage = book?.progressPage
+  const serverCfi = book?.progressCfi
+  const hasServer =
+    (serverPage != null && Number(serverPage) > 0) ||
+    (serverCfi && String(serverCfi).trim())
+  if (!hasServer) return local
+  const serverUpdated = book.progressUpdatedAt
+    ? new Date(book.progressUpdatedAt).getTime()
+    : 0
+  const localUpdated = Number(local?.updatedAt || 0)
+  // 本机更新更晚时先用本机（刚翻页未同步完），否则用服务端
+  if (local && localUpdated > serverUpdated + 1000) return local
+  return {
+    engine: book.progressEngine || local?.engine,
+    page: serverPage || local?.page || 1,
+    foliateCfi: serverCfi || local?.foliateCfi || undefined,
+    updatedAt: serverUpdated || localUpdated || Date.now()
+  }
+}
+
+function buildProgressPayload() {
+  return {
     engine: engine.value,
     page: page.value,
     foliateCfi: lastFoliateCfi || undefined,
     updatedAt: Date.now()
   }
+}
+
+function saveProgress(options = {}) {
+  if (!progressKey || !props.book?.id) return
+  const payload = buildProgressPayload()
   localStorage.setItem(progressStorageKey(props.book.id), JSON.stringify(payload))
+  const bookId = props.book.bookId
+  if (!bookId) return
+
+  const syncKey = `${bookId}:${payload.engine}:${payload.page}:${payload.foliateCfi || ''}`
+  if (syncKey === lastSyncedProgressKey && !options.force) return
+
+  const flush = () => {
+    progressSaveTimer = 0
+    const latest = buildProgressPayload()
+    const key = `${bookId}:${latest.engine}:${latest.page}:${latest.foliateCfi || ''}`
+    if (key === lastSyncedProgressKey && !options.force) return
+    lastSyncedProgressKey = key
+    // 翻页中的 relocate 很密：只静默写服务端；关闭时再通知书架刷新进度展示
+    if (options.emitParent) {
+      emit('progress', {
+        bookId,
+        engine: latest.engine,
+        page: latest.page,
+        foliateCfi: latest.foliateCfi || '',
+        updatedAt: latest.updatedAt
+      })
+    }
+    updateSimBookProgress(bookId, {
+      engine: latest.engine,
+      page: latest.page,
+      foliateCfi: latest.foliateCfi || ''
+    }).catch((e) => {
+      console.warn('sync reading progress failed', e)
+      lastSyncedProgressKey = ''
+    })
+  }
+
+  if (options.immediate) {
+    if (progressSaveTimer) {
+      window.clearTimeout(progressSaveTimer)
+      progressSaveTimer = 0
+    }
+    flush()
+    return
+  }
+  if (progressSaveTimer) window.clearTimeout(progressSaveTimer)
+  progressSaveTimer = window.setTimeout(flush, 800)
 }
 
 function onKey(e) {
@@ -717,26 +791,40 @@ async function openBook() {
   pageCount.value = 0
 
   const book = props.book
-  if (!book?.id) {
+  if (!book?.id && !book?.bookId) {
     error.value = '未找到书籍'
     loading.value = false
     return
   }
 
-  progressKey = progressStorageKey(book.id)
-  const saved = loadProgress(book.id)
+  const progressId = book.id || String(book.bookId)
+  progressKey = progressStorageKey(progressId)
+  lastSyncedProgressKey = ''
+  const saved = loadProgress(progressId, book)
   const ext = String(book.extension || '').toLowerCase()
 
   try {
-    const fileRow = await getLocalFile(book.id)
-    if (!fileRow?.blob) {
-      error.value =
-        '这本书没有保存原文（可能是旧版导入）。请删除后重新「导入本地图书」，即可阅读。'
+    if (!book.bookId) {
+      error.value = '图书未同步到服务器，请重新「导入本地图书」。'
       loading.value = false
       return
     }
-
-    const blob = fileRow.blob
+    const raw = await fetchSimBookContent(book.bookId)
+    if (!blobValidate(raw)) {
+      let msg = '下载原文失败'
+      try {
+        const text = await raw.text()
+        const obj = JSON.parse(text)
+        if (obj?.msg) msg = obj.msg
+      } catch {
+        /* ignore */
+      }
+      throw new Error(msg)
+    }
+    const blob =
+      raw instanceof Blob
+        ? raw
+        : new Blob([raw], { type: 'application/octet-stream' })
     const imageExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif'])
 
     if (ext === 'pdf') {
@@ -959,6 +1047,7 @@ watch(
     } else if (!isOpen) {
       window.removeEventListener('resize', onReaderResize)
       document.body.classList.remove('sim-reader-open')
+      saveProgress({ immediate: true, force: true, emitParent: true })
       await destroyEngines()
       engine.value = ''
       error.value = ''
@@ -969,7 +1058,9 @@ watch(
 onUnmounted(() => {
   window.removeEventListener('resize', onReaderResize)
   if (resizeTimer) window.clearTimeout(resizeTimer)
+  if (progressSaveTimer) window.clearTimeout(progressSaveTimer)
   document.body.classList.remove('sim-reader-open')
+  saveProgress({ immediate: true, force: true, emitParent: true })
   destroyEngines()
 })
 </script>

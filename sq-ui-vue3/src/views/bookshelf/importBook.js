@@ -45,12 +45,38 @@ const EXT_PALETTE = {
   default: ['#2c2c2e', '#3a3a3c', '#1c1c1e']
 }
 
+const JUNK_PAREN_RE = /^(z-library|z-lib\.sk|1lib\.sk|z-lib\.se|zlib|pdf|epub|mobi)$/i
+
 export function parseFileName(file) {
   const name = file.name || '未命名'
   const dot = name.lastIndexOf('.')
-  const title = dot > 0 ? name.slice(0, dot) : name
+  const rawTitle = dot > 0 ? name.slice(0, dot) : name
   const ext = (dot > 0 ? name.slice(dot + 1) : '').toLowerCase()
-  return { title, ext }
+  return { title: normalizeBookTitle(rawTitle), ext, rawTitle }
+}
+
+/** 去掉网盘/库站点噪声；主名只剩 _ 时回退括号内有意义文案（如出版社） */
+export function normalizeBookTitle(title) {
+  const raw = String(title || '').trim()
+  if (!raw) return '未命名'
+  const parens = []
+  raw.replace(/[（(]([^）)]+)[）)]/g, (_, inner) => {
+    const t = String(inner || '').trim()
+    if (t && !JUNK_PAREN_RE.test(t)) parens.push(t)
+    return ''
+  })
+  let main = raw
+    .replace(/[（(][^）)]*[）)]/g, ' ')
+    .replace(/\[.*?\]/g, ' ')
+    .replace(/Z-Library/gi, ' ')
+    .replace(/限美|Pdg2Pic/gi, ' ')
+    .replace(/[._]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!main || /^[\s_\-·.]+$/.test(main)) {
+    main = parens[0] || '未命名'
+  }
+  return main
 }
 
 export function isImportableFile(file) {
@@ -59,7 +85,14 @@ export function isImportableFile(file) {
 }
 
 export function shortTitle(title, maxLen = 10) {
-  let cleaned = String(title || '')
+  const raw = String(title || '').trim()
+  const parens = []
+  raw.replace(/[（(]([^）)]+)[）)]/g, (_, inner) => {
+    const t = String(inner || '').trim()
+    if (t && !JUNK_PAREN_RE.test(t)) parens.push(t)
+    return ''
+  })
+  let cleaned = raw
     .replace(/[（(].*?[）)]/g, '')
     .replace(/\[.*?]/g, '')
     .replace(/《|》/g, '')
@@ -70,6 +103,9 @@ export function shortTitle(title, maxLen = 10) {
     .replace(/·+/g, '·')
     .replace(/^·|·$/g, '')
     .trim()
+  if (!cleaned || /^[·_\-.]+$/.test(cleaned)) {
+    cleaned = (parens[0] || '').replace(/\s+/g, '')
+  }
   if (!cleaned) return '未命名'
   const n = Math.max(4, Math.min(14, maxLen | 0))
   return cleaned.length > n ? cleaned.slice(0, n) : cleaned

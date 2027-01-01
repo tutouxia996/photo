@@ -78,7 +78,7 @@
             type="button"
             class="import-btn"
             :disabled="importing || selectMode"
-            title="从本地文件导入 epub/pdf/txt 等图书"
+            title="选择本地 epub/pdf/txt 等图书并上传到服务器"
             @click="triggerImport"
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -112,14 +112,15 @@
           · 点击书籍阅读 · 长按拖拽排序
         </template>
         <template v-if="userBooks.length">
-          · 已导入 {{ userBooks.length }} 本本地书
+          · 已导入 {{ userBooks.length }} 本
+          <template v-if="isAdminViewer">（含全部账号）</template>
         </template>
       </p>
     </header>
 
     <div v-if="!books.length" class="shelf-empty">
       <p>书架还是空的</p>
-      <p class="shelf-empty-hint">点击右上角「导入本地图书」添加 epub / pdf / txt，再点击书籍即可阅读</p>
+      <p class="shelf-empty-hint">点击右上角「导入本地图书」上传到服务器，再点击书籍即可阅读</p>
     </div>
 
     <!-- 纯净竖立：立体书块；悬停出图标，点击图标再选摆放样式 -->
@@ -135,6 +136,7 @@
           :key="book.id"
           class="book"
           :data-book-id="book.id"
+          :title="ownerHint(book)"
           :class="bookStateClass(book)"
           :style="bookCssVars(book, bookIdx)"
           @mouseenter="activateBook(book.id)"
@@ -259,6 +261,7 @@
             v-for="book in row"
             :key="book.id"
             class="cover-3d"
+            :title="ownerHint(book)"
             :class="{
               pulled: !selectMode && activeId === book.id,
               selected: selectMode && isSelected(book.id)
@@ -297,30 +300,34 @@
       </div>
     </div>
 
-    <BookReader :open="!!readingBook" :book="readingBook" @close="closeReader" />
+    <BookReader
+      :open="!!readingBook"
+      :book="readingBook"
+      @close="closeReader"
+      @progress="onReaderProgress"
+    />
   </div>
 </template>
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { isExternal } from '@/utils/validate'
+import useUserStore from '@/store/modules/user'
+import {
+  deleteSimBooks,
+  listSimBooks,
+  sortSimBooks,
+  updateSimBook,
+  uploadSimBook
+} from '@/api/bookshelf/book'
 import {
   IMPORT_ACCEPT,
   isImportableFile,
   parseFileName,
-  processLocalFile,
-  regenerateSpineForBook
+  processLocalFile
 } from './importBook'
-import {
-  clearAllLocalBooks,
-  deleteLocalBook,
-  findLocalByTitleExt,
-  hasLocalFile,
-  isReadableExt,
-  listLocalBooks,
-  putLocalBook,
-  putLocalFile
-} from './localStore'
+import { isReadableExt } from './localStore'
 import BookReader from './BookReader.vue'
 
 const coverModules = import.meta.glob('@/assets/bookshelf/covers/*.png', {
@@ -349,13 +356,12 @@ const STANCE_OPTIONS = [
   { id: 'showcase', label: '展陈' }
 ]
 const STANCE_IDS = STANCE_OPTIONS.map((o) => o.id)
-const STANCE_STORAGE_KEY = 'sim-shelf-stances'
-const DATA_WIPE_KEY = 'sim-shelf-data-wiped-20260330'
 
 /* 侧倾：倚靠竖立/展陈用常规角；倚靠平躺略陡，但要避免叠进邻书 */
 const LEAN_DEG = 8
 const LEAN_DEG_ON_FLAT = 12
 
+const userStore = useUserStore()
 const userBooks = ref([])
 const mode = ref(localStorage.getItem('sim-shelf-mode') || 'upright')
 const activeId = ref(null)
@@ -371,7 +377,6 @@ const readingBook = ref(null)
 const selectMode = ref(false)
 const selectedIds = ref(new Set())
 const deleting = ref(false)
-const stanceMap = ref(loadStanceMap())
 let leaveTimer = 0
 let longPressTimer = 0
 let pressStart = null
@@ -383,7 +388,84 @@ const selectedCount = computed(() => selectedIds.value.size)
 const allSelected = computed(
   () => userBooks.value.length > 0 && selectedIds.value.size === userBooks.value.length
 )
+const isAdminViewer = computed(() => {
+  const roles = userStore.roles || []
+  const perms = userStore.permissions || []
+  return roles.includes('admin') || perms.includes('*:*:*')
+})
 const LONG_PRESS_MS = 420
+
+function resolveMediaUrl(url) {
+  if (!url) return ''
+  if (
+    isExternal(url) ||
+    url.startsWith('blob:') ||
+    url.startsWith('data:') ||
+    url.startsWith('//')
+  ) {
+    return url
+  }
+  const base = import.meta.env.VITE_APP_BASE_API || ''
+  // 已带过前缀则不再拼，避免 /dev-api/dev-api/...
+  if (base && (url === base || url.startsWith(base + '/'))) return url
+  return base + url
+}
+
+function parseSpineColors(raw) {
+  if (Array.isArray(raw)) return raw
+  if (!raw) return []
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function mapServerBook(row) {
+  if (!row) return null
+  const bookId = row.bookId
+  return {
+    id: String(bookId),
+    bookId,
+    title: row.title || '',
+    shortTitle: row.shortTitle || row.title || '',
+    extension: row.extension || '',
+    // 存服务端相对路径；展示时再 resolve，避免重复拼 /dev-api
+    coverUrl: row.coverUrl || '',
+    spineUrl: row.spineUrl || '',
+    spineColors: parseSpineColors(row.spineColors),
+    spineWidth: row.spineWidth ?? 18,
+    spineHeight: row.spineHeight ?? 160,
+    textLight: !!row.textLight,
+    spineVersion: row.spineVersion ?? 9,
+    fileName: row.fileName || '',
+    fileSize: row.fileSize || 0,
+    createdAt: row.createTime ? new Date(row.createTime).getTime() : Date.now(),
+    sortIndex: row.sortIndex ?? 0,
+    stance: row.stance || 'upright',
+    createBy: row.createBy || '',
+    progressEngine: row.progressEngine || '',
+    progressPage: row.progressPage || null,
+    progressCfi: row.progressCfi || '',
+    progressUpdatedAt: row.progressUpdatedAt || null
+  }
+}
+
+function dataUrlToBlob(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string') return null
+  if (!dataUrl.startsWith('data:')) return null
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0) return null
+  const meta = dataUrl.slice(0, comma)
+  const b64 = dataUrl.slice(comma + 1)
+  const mimeMatch = /data:(.*?);base64/i.exec(meta)
+  const mime = (mimeMatch && mimeMatch[1]) || 'image/png'
+  const bin = atob(b64)
+  const arr = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
+  return new Blob([arr], { type: mime })
+}
 
 function isSelected(id) {
   return selectedIds.value.has(id)
@@ -437,47 +519,31 @@ async function deleteSelected() {
 
   deleting.value = true
   try {
-    await Promise.all(ids.map((id) => deleteLocalBook(id)))
+    const bookIds = ids
+      .map((id) => {
+        const b = userBooks.value.find((x) => x.id === id)
+        return b?.bookId
+      })
+      .filter(Boolean)
+    await deleteSimBooks(bookIds)
     const idSet = new Set(ids)
     userBooks.value = userBooks.value
       .filter((b) => !idSet.has(b.id))
       .map((b, i) => ({ ...b, sortIndex: i }))
-    const nextStance = { ...stanceMap.value }
-    for (const id of ids) delete nextStance[id]
-    stanceMap.value = nextStance
-    persistStanceMap()
     selectedIds.value = new Set()
     if (!userBooks.value.length) selectMode.value = false
-    try {
-      await Promise.all(userBooks.value.map((b) => putLocalBook(b)))
-    } catch (e) {
-      console.warn('persist after delete failed', e)
-    }
     await resolveUnstableLeans()
     ElMessage.success(ids.length === 1 ? '已删除 1 本' : `已删除 ${ids.length} 本`)
   } catch (e) {
     console.warn('delete books failed', e)
-    ElMessage.error('删除失败')
+    ElMessage.error(e?.message || '删除失败')
   } finally {
     deleting.value = false
   }
 }
 
-function loadStanceMap() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(STANCE_STORAGE_KEY) || '{}')
-    return raw && typeof raw === 'object' ? raw : {}
-  } catch {
-    return {}
-  }
-}
-
-function persistStanceMap() {
-  localStorage.setItem(STANCE_STORAGE_KEY, JSON.stringify(stanceMap.value))
-}
-
 function bookStance(book) {
-  return stanceMap.value[book.id] || book.stance || 'upright'
+  return book?.stance || 'upright'
 }
 
 function activateBook(id) {
@@ -595,9 +661,8 @@ async function openReader(book) {
     ElMessage.warning(`暂不支持阅读 .${ext || '?'}，请导入 PDF / EPUB / MOBI / TXT`)
     return
   }
-  const hasFile = await hasLocalFile(book.id)
-  if (!hasFile) {
-    ElMessage.warning('旧导入未保存原文，请重新导入后再阅读')
+  if (!book.bookId) {
+    ElMessage.warning('图书未同步到服务器，请重新导入')
     return
   }
   readingBook.value = book
@@ -606,6 +671,23 @@ async function openReader(book) {
 
 function closeReader() {
   readingBook.value = null
+}
+
+function onReaderProgress(payload) {
+  if (!payload?.bookId) return
+  const idx = userBooks.value.findIndex((b) => b.bookId === payload.bookId)
+  if (idx < 0) return
+  const cur = userBooks.value[idx]
+  // 只改书架列表元数据；阅读中勿替换 readingBook，否则会触发重绘闪烁
+  userBooks.value.splice(idx, 1, {
+    ...cur,
+    progressEngine: payload.engine || cur.progressEngine || '',
+    progressPage: payload.page || null,
+    progressCfi: payload.foliateCfi || '',
+    progressUpdatedAt: payload.updatedAt
+      ? new Date(payload.updatedAt).toISOString()
+      : new Date().toISOString()
+  })
 }
 
 function onBookPointerDown(e, book, idx) {
@@ -679,9 +761,12 @@ async function onPressUp() {
     })
     userBooks.value = list
     try {
-      await Promise.all(list.map((b) => putLocalBook({ ...b })))
+      await sortSimBooks(
+        list.map((b) => ({ bookId: b.bookId, sortIndex: b.sortIndex }))
+      )
     } catch (err) {
       console.warn('persist order failed', err)
+      ElMessage.error('排序保存失败')
     }
     await resolveUnstableLeans()
     return
@@ -759,29 +844,23 @@ function stanceDisabledReason(book, stance) {
 async function resolveUnstableLeans() {
   const list = userBooks.value
   if (!list.length) return
-  const nextMap = { ...stanceMap.value }
   const changed = []
   for (let i = 0; i < list.length; i++) {
     const book = list[i]
-    const s = nextMap[book.id] || book.stance || 'upright'
+    const s = book.stance || 'upright'
     let next = s
     if (s === 'leanLeft' && !canLeanLeftAt(i, list)) next = 'flat'
     if (s === 'leanRight' && !canLeanRightAt(i, list)) next = 'flat'
-    if (next !== s) {
-      nextMap[book.id] = next
-      changed.push({ book, stance: next })
-    }
+    if (next !== s) changed.push({ book, stance: next })
   }
   if (!changed.length) return
-  stanceMap.value = nextMap
-  persistStanceMap()
   for (const { book, stance } of changed) {
     const idx = userBooks.value.findIndex((b) => b.id === book.id)
     if (idx < 0) continue
     const updated = { ...userBooks.value[idx], stance }
     userBooks.value.splice(idx, 1, updated)
     try {
-      await putLocalBook(updated)
+      if (updated.bookId) await updateSimBook(updated.bookId, { stance })
     } catch (e) {
       console.warn('resolve lean failed', e)
     }
@@ -796,18 +875,16 @@ async function setBookStance(book, stance) {
     return
   }
   activateBook(book.id)
-  stanceMap.value = { ...stanceMap.value, [book.id]: stance }
-  persistStanceMap()
   menuId.value = null
-  // 本地导入书同步写入 IndexedDB
   const idx = userBooks.value.findIndex((b) => b.id === book.id)
   if (idx >= 0) {
     const next = { ...userBooks.value[idx], stance }
     userBooks.value.splice(idx, 1, next)
     try {
-      await putLocalBook(next)
+      if (next.bookId) await updateSimBook(next.bookId, { stance })
     } catch (e) {
       console.warn('save stance failed', e)
+      ElMessage.error('摆放保存失败')
     }
   }
   await resolveUnstableLeans()
@@ -831,49 +908,13 @@ onMounted(async () => {
   document.querySelector('.app-main')?.classList.add('shelf-overflow')
   window.addEventListener('resize', onShowcaseResize)
   try {
-    // 一次性清空历史书籍与摆放缓存（资源目录已清空）
-    if (!localStorage.getItem(DATA_WIPE_KEY)) {
-      await clearAllLocalBooks()
-      localStorage.removeItem(STANCE_STORAGE_KEY)
-      stanceMap.value = {}
-      localStorage.setItem(DATA_WIPE_KEY, '1')
-      userBooks.value = []
-      return
-    }
-
-    const list = await listLocalBooks()
-    // 旧导入书脊是整段旋转侧躺字，升级为正立竖排
-    const fixed = []
-    for (const book of list) {
-      // 合并已存摆放样式
-      if (book.stance && !stanceMap.value[book.id]) {
-        stanceMap.value[book.id] = book.stance
-      }
-      if (book.spineVersion >= 9) {
-        fixed.push(book)
-        continue
-      }
-      try {
-        const next = await regenerateSpineForBook(book)
-        if (book.stance) next.stance = book.stance
-        await putLocalBook(next)
-        fixed.push(next)
-      } catch (e) {
-        console.warn('regen spine failed', book.id, e)
-        fixed.push(book)
-      }
-    }
-    persistStanceMap()
-    fixed.sort(
-      (a, b) => (a.sortIndex ?? a.createdAt ?? 0) - (b.sortIndex ?? b.createdAt ?? 0)
-    )
-    fixed.forEach((b, i) => {
-      b.sortIndex = i
-    })
-    userBooks.value = fixed
+    const res = await listSimBooks()
+    const rows = Array.isArray(res.data) ? res.data : []
+    userBooks.value = rows.map(mapServerBook).filter(Boolean)
     await resolveUnstableLeans()
   } catch (e) {
-    console.warn('load local books failed', e)
+    console.warn('load bookshelf failed', e)
+    ElMessage.error(e?.message || '加载书架失败')
   }
   await nextTick()
   measureShowcasePerRow()
@@ -897,15 +938,14 @@ function setMode(next) {
 }
 
 function coverUrl(book) {
-  if (book.coverUrl) return book.coverUrl
+  if (book.coverUrl) return resolveMediaUrl(book.coverUrl)
   return covers[book.cover] || ''
 }
 
 function spineUrl(book) {
-  if (book.spineUrl) return book.spineUrl
+  if (book.spineUrl) return resolveMediaUrl(book.spineUrl)
   const url = spines[book.spineImage] || coverUrl(book)
   if (!url || typeof url !== 'string') return url
-  // 强制刷新演示书脊贴图缓存
   return url.includes('?') ? `${url}&v=spine9` : `${url}?v=spine9`
 }
 
@@ -1101,22 +1141,42 @@ async function onFilesPicked(e) {
       }
       seen.add(key)
       try {
-        const dup = await findLocalByTitleExt(title, ext)
+        const dup = userBooks.value.find(
+          (b) =>
+            String(b.title || '').toLowerCase() === title.toLowerCase() &&
+            String(b.extension || '').toLowerCase() === ext &&
+            (!isAdminViewer.value || b.createBy === userStore.name)
+        )
         if (dup) {
           skipped++
           continue
         }
-        const book = await processLocalFile(file)
-        book.sortIndex = 0
-        const rest = userBooks.value.map((b, i) => ({ ...b, sortIndex: i + 1 }))
-        await putLocalBook(book)
-        await putLocalFile(book.id, file, {
-          mimeType: file.type || '',
-          fileName: file.name,
-          extension: book.extension
-        })
-        await Promise.all(rest.map((b) => putLocalBook(b)))
-        userBooks.value = [book, ...rest]
+        const localMeta = await processLocalFile(file)
+        const fd = new FormData()
+        fd.append('file', file, file.name)
+        const coverBlob = dataUrlToBlob(localMeta.coverUrl)
+        const spineBlob = dataUrlToBlob(localMeta.spineUrl)
+        if (coverBlob) fd.append('cover', coverBlob, 'cover.png')
+        if (spineBlob) fd.append('spine', spineBlob, 'spine.png')
+        fd.append('title', localMeta.title || title)
+        fd.append('shortTitle', localMeta.shortTitle || '')
+        fd.append('extension', localMeta.extension || ext)
+        fd.append('spineWidth', String(localMeta.spineWidth || 18))
+        fd.append('spineHeight', String(localMeta.spineHeight || 160))
+        fd.append('textLight', localMeta.textLight ? 'true' : 'false')
+        fd.append('spineVersion', String(localMeta.spineVersion || 9))
+        fd.append('stance', 'upright')
+        if (localMeta.spineColors?.length) {
+          fd.append('spineColors', JSON.stringify(localMeta.spineColors))
+        }
+        const res = await uploadSimBook(fd, { showActionLoading: false })
+        const mapped = mapServerBook(res.data)
+        if (!mapped) throw new Error('上传成功但未返回图书信息')
+        const rest = userBooks.value.map((b, idx) => ({
+          ...b,
+          sortIndex: idx + 1
+        }))
+        userBooks.value = [mapped, ...rest]
         imported++
       } catch (err) {
         console.warn('import failed', file.name, err)
@@ -1146,6 +1206,11 @@ async function onFilesPicked(e) {
     message: parts.join('，'),
     duration: failed ? 4500 : 2500
   })
+}
+
+function ownerHint(book) {
+  if (!isAdminViewer.value || !book?.createBy) return book?.shortTitle || book?.title || ''
+  return `${book.shortTitle || book.title || ''} · ${book.createBy}`
 }
 </script>
 
