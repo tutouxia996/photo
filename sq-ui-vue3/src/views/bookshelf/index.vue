@@ -148,6 +148,7 @@
           :style="bookCssVars(cell.book, cell.index)"
           @mouseenter="activateBook(cell.book.id)"
           @pointerdown="onBookPointerDown($event, cell.book, cell.index)"
+          @contextmenu.prevent="onBookContextMenu($event, cell.book)"
         >
           <span
             v-if="selectMode"
@@ -215,32 +216,18 @@
             </div>
           </div>
 
-          <!-- 交互层：只跟倾斜角走（2D），不进 3D 抽出，保证可点 -->
+          <!-- 交互层：右键打开摆放菜单（只跟倾斜角走，不进 3D） -->
           <div
             v-if="!selectMode"
             class="book-chrome"
             @mouseenter="activateBook(cell.book.id)"
           >
-            <button
-              v-show="activeId === cell.book.id"
-              type="button"
-              class="stance-pin"
-              title="摆放样式"
-              @click.stop="onPinDown(cell.book.id)"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  d="M12 6V3L8 7l4 4V8c2.76 0 5 2.24 5 5a5 5 0 0 1-8.66 3.44l-1.42 1.42A7 7 0 0 0 19 13c0-3.87-3.13-7-7-7zm-5 2.56L5.14 7.14A7 7 0 0 0 5 13c0 3.87 3.13 7 7 7v3l4-4-4-4v3a5 5 0 0 1-5-5c0-.9.24-1.75.66-2.48z"
-                />
-              </svg>
-            </button>
-
             <div
               v-show="menuId === cell.book.id"
               class="stance-pop"
               @mousedown.stop
               @click.stop
+              @contextmenu.prevent
             >
               <div class="stance-pop-inner">
                 <button
@@ -377,9 +364,11 @@ const STANCE_OPTIONS = [
 ]
 const STANCE_IDS = STANCE_OPTIONS.map((o) => o.id)
 
-/* 侧倾：倚靠竖立/展陈用常规角；倚靠平躺略陡，但要避免叠进邻书 */
-const LEAN_DEG = 8
-const LEAN_DEG_ON_FLAT = 12
+/* 侧倾：倾角由与支撑几何动态求解（书脊顶/顶角刚好搁上、不穿透） */
+const LEAN_DEG_MAX = 16
+const LEAN_DEG_MAX_FLAT = 22
+const LEAN_FLAT_TARGET_DEG = 14
+const SHELF_WALL_X = 8
 
 const userStore = useUserStore()
 const userBooks = ref([])
@@ -578,28 +567,18 @@ function activateBook(id) {
   activeId.value = id
 }
 
-function toggleStanceMenu(id) {
+/** 右键打开摆放样式菜单（再次右键同一本则关闭） */
+function onBookContextMenu(e, book) {
+  if (selectMode.value || !book?.id) return
   if (leaveTimer) {
     clearTimeout(leaveTimer)
     leaveTimer = 0
   }
-  menuId.value = menuId.value === id ? null : id
-  activeId.value = id
-}
-
-let lastPinAt = 0
-function onPinDown(id) {
-  // 同一次按下可能同时冒泡 pointerdown + click；短窗去重
-  const now = Date.now()
-  if (now - lastPinAt < 360) return
-  lastPinAt = now
-  if (leaveTimer) {
-    clearTimeout(leaveTimer)
-    leaveTimer = 0
-  }
-  activeId.value = id
-  // 再次点同一图标才关闭；避免连击被当成“点了没开”
-  menuId.value = menuId.value === id ? null : id
+  cancelLongPress()
+  pressStart = null
+  pressMoved = false
+  activeId.value = book.id
+  menuId.value = menuId.value === book.id ? null : book.id
 }
 
 function bookStateClass(book) {
@@ -770,8 +749,8 @@ function findNearestFreeX(desiredX, width, others, rowWidth) {
 }
 
 /**
- * 同层从左到右消除重叠（必要时整层紧凑重排）。
- * preferId：同位冲突时优先保住这本（拖动落点），其余往右推。
+ * 同层从左到右消除底边重叠（仅占位宽度，不含侧倾视觉伸出）。
+ * 左倾/右倾不得改动 shelfX；preferId：拖动落点优先。
  */
 function resolveRowOverlaps(
   list,
@@ -844,36 +823,6 @@ function packMissingShelfX(list) {
   return rebuildBooksByShelf(copies)
 }
 
-/** 按最终顺序写回 shelfX：插入点前的书保持原位，插入本及右侧依次推开 */
-function layoutRowByOrder(rowOrdered, insertIdx, rowWidth) {
-  if (!rowOrdered.length) return
-  const idx = Math.max(0, Math.min(insertIdx, rowOrdered.length - 1))
-  const before = rowOrdered.slice(0, idx)
-  const inserted = rowOrdered[idx]
-  const after = rowOrdered.slice(idx + 1)
-
-  let x = 16
-  if (before.length) {
-    for (const b of before) {
-      b.shelfX = Math.max(8, Number(b.shelfX) || 0)
-    }
-    const prev = before[before.length - 1]
-    x = (Number(prev.shelfX) || 0) + bookFootprint(prev)
-  }
-  inserted.shelfX = x
-  x += bookFootprint(inserted)
-  for (const b of after) {
-    const bx = Math.max(8, Number(b.shelfX) || 0)
-    if (bx < x) {
-      b.shelfX = x
-      x += bookFootprint(b)
-    } else {
-      x = bx + bookFootprint(b)
-    }
-  }
-  resolveRowOverlaps(rowOrdered, Number(inserted.shelfRow) || 0, rowWidth, inserted.id)
-}
-
 function applyShelfDrop(fromId, target) {
   if (!fromId || !target) return null
   const list = userBooks.value.map((b) => ({ ...b }))
@@ -942,13 +891,36 @@ function applyShelfDrop(fromId, target) {
     return rebuildBooksByShelf(list)
   }
 
-  // 插到 at：与旧版一样按顺序插入（不是交换）
-  if (oldRow === shelfRow && oldIdx === at) return null
+  // 顺序未变：仍可在左右邻书之间的空隙里平移贴紧（否则会弹回原地）
+  if (oldRow === shelfRow && oldIdx === at) {
+    const prev = at > 0 ? others[at - 1] : null
+    const next = others[at] || null
+    const minX = prev
+      ? (Number(prev.shelfX) || 0) + bookFootprint(prev)
+      : 8
+    const maxPlace = next
+      ? Math.max(minX, (Number(next.shelfX) || 0) - w)
+      : maxX
+    const placeX = Math.max(minX, Math.min(desiredX, maxPlace))
+    if (Math.abs((Number(item.shelfX) || 0) - placeX) < 3) return null
+    item.shelfRow = shelfRow
+    item.shelfX = placeX
+    resolveRowOverlaps(list, shelfRow, rowWidth, fromId)
+    return rebuildBooksByShelf(list)
+  }
 
+  // 顺序变化：插到 at，并尽量贴靠落点两侧
   item.shelfRow = shelfRow
-  const rowOrdered = [...others]
-  rowOrdered.splice(at, 0, item)
-  layoutRowByOrder(rowOrdered, at, rowWidth)
+  const prevN = at > 0 ? others[at - 1] : null
+  const nextN = others[at] || null
+  const minIns = prevN
+    ? (Number(prevN.shelfX) || 0) + bookFootprint(prevN)
+    : 8
+  const maxIns = nextN
+    ? Math.max(minIns, (Number(nextN.shelfX) || 0) - w)
+    : maxX
+  item.shelfX = Math.max(minIns, Math.min(desiredX, maxIns))
+  resolveRowOverlaps(list, shelfRow, rowWidth, fromId)
   if (oldRow !== shelfRow) {
     resolveRowOverlaps(list, oldRow, rowContentWidth(oldRow))
   }
@@ -1032,7 +1004,9 @@ function onReaderProgress(payload) {
 
 function onBookPointerDown(e, book, idx) {
   if (e.button !== 0) return
-  if (e.target.closest?.('.stance-pin, .stance-pop')) return
+  if (e.target.closest?.('.stance-pop')) return
+  // 左键按下时若菜单开着，先关掉，避免松手被当成「点了菜单外」而误开阅读
+  if (menuId.value && menuId.value !== book.id) menuId.value = null
   cancelLongPress()
   pressMoved = false
   lastPointer = { x: e.clientX, y: e.clientY }
@@ -1134,57 +1108,285 @@ async function onPressUp() {
   }
 }
 
-/** 可倚靠：任意邻书均可（含平躺；倚靠平躺时角度更大） */
+/** 可倚靠：任意邻书均可（含平躺） */
 function isLeanSupport(book) {
   return !!book
 }
 
-/** 当前书侧倾角度：倚靠平躺时更陡 */
-function leanAngleDeg(book, index) {
+/** 视觉底边左右缘（与 CSS 槽宽一致，勿用含 padding 的 footprint） */
+function bookVisualLeft(book) {
+  return Math.max(0, Number(book.shelfX) || 0)
+}
+
+function bookVisualWidth(book) {
   const stance = bookStance(book)
-  if (stance === 'leanLeft') {
-    const left =
-      mode.value === 'upright'
-        ? spatialNeighbors(book, books.value).prev
-        : index > 0
-          ? books.value[index - 1]
-          : null
-    if (left && bookStance(left) === 'flat') return LEAN_DEG_ON_FLAT
-    return LEAN_DEG
+  if (stance === 'flat') return Math.max(48, Number(book.spineHeight) || 160)
+  if (stance === 'showcase') {
+    return Math.max(72, Math.round((Number(book.spineHeight) || 160) * 0.68))
   }
+  return Math.max(8, Number(book.spineWidth) || 18)
+}
+
+function bookVisualRight(book) {
+  return bookVisualLeft(book) + bookVisualWidth(book)
+}
+
+function leanSupportBook(book, side, list = userBooks.value) {
+  const { prev, next } = spatialNeighbors(book, list)
+  return side === 'left' ? prev : next
+}
+
+/**
+ * 本书与支撑之间的底边空隙。
+ * 双方对倾时各用一半，避免两边都按全隙伸出而顶穿。
+ */
+function leanSupportGap(book, side, list = userBooks.value) {
+  const support = leanSupportBook(book, side, list)
+  if (side === 'left') {
+    if (!support) return bookVisualLeft(book) - SHELF_WALL_X
+    let gap = bookVisualLeft(book) - bookVisualRight(support)
+    if (bookStance(support) === 'leanRight') gap *= 0.5
+    return gap
+  }
+  if (!support) return Number.POSITIVE_INFINITY
+  let gap = bookVisualLeft(support) - bookVisualRight(book)
+  if (bookStance(support) === 'leanLeft') gap *= 0.5
+  return gap
+}
+
+/**
+ * 外侧底角旋转后，书脊顶相对直立右/左缘的水平伸出
+ * reach = h·sinθ − w·(1−cosθ)（与 CSS transform-origin 外底角一致）
+ */
+function leanTipReachPx(book, deg) {
+  const h = Math.max(40, Number(book.spineHeight) || 160)
+  const w = Math.max(8, Number(book.spineWidth) || 18)
+  const r = (Math.max(0, Number(deg) || 0) * Math.PI) / 180
+  return Math.max(0, h * Math.sin(r) - w * (1 - Math.cos(r)))
+}
+
+function leanTipHeightPx(book, deg) {
+  const h = Math.max(40, Number(book.spineHeight) || 160)
+  const r = (Math.max(0, Number(deg) || 0) * Math.PI) / 180
+  return h * Math.cos(r)
+}
+
+function leanSupportContactHeight(support) {
+  if (!support) return 240
+  const stance = bookStance(support)
+  if (stance === 'flat') return Math.max(12, Number(support.spineWidth) || 18)
+  if (stance === 'showcase') return Math.max(40, Number(support.spineHeight) || 160)
+  return Math.max(40, Number(support.spineHeight) || 160)
+}
+
+/**
+ * 斜靠平躺时：倾角 θ 对应的「底边应留空隙」。
+ * 外底角旋转后，靠近平躺一侧的书缘恰好过近端顶角：
+ * gap = flatH·tanθ − w·(1−cosθ)
+ * （书缘贴顶角、不切进平躺书身）
+ */
+function flatLeanNeedGapPx(book, deg, flatH) {
+  const w = Math.max(8, Number(book.spineWidth) || 18)
+  const r = (Math.max(0, Number(deg) || 0) * Math.PI) / 180
+  const h = Math.max(8, Number(flatH) || 18)
+  return Math.max(0, h * Math.tan(r) - w * (1 - Math.cos(r)))
+}
+
+/**
+ * 斜靠平躺书：由底边空隙反解倾角，使书缘刚好搁在近端顶角上（不穿透）。
+ */
+function solveLeanOnFlatDeg(book, support, side) {
+  if (!support || bookStance(support) !== 'flat') return null
+  const flatH = leanSupportContactHeight(support)
+  const gap =
+    side === 'left'
+      ? bookVisualLeft(book) - bookVisualRight(support)
+      : bookVisualLeft(support) - bookVisualRight(book)
+  const g = Math.max(0, gap)
+  const maxDeg = LEAN_DEG_MAX_FLAT
+  if (flatLeanNeedGapPx(book, maxDeg, flatH) < g - 0.5) return null
+
+  let lo = 0
+  let hi = maxDeg
+  for (let i = 0; i < 28; i++) {
+    const mid = (lo + hi) / 2
+    if (flatLeanNeedGapPx(book, mid, flatH) >= g) hi = mid
+    else lo = mid
+  }
+  return Math.max(0, Math.min(maxDeg, hi))
+}
+
+/**
+ * 求刚好搭上支撑的倾角：
+ * - 竖立/展陈：书脊顶水平伸出 = 底边空隙
+ * - 平躺：搁在近端顶角上 θ = atan(水平距 / 平躺厚)
+ */
+function solveLeanAngleDeg(book, support, gap) {
+  if (support && bookStance(support) === 'flat') {
+    const stance = bookStance(book)
+    const side = stance === 'leanLeft' ? 'left' : 'right'
+    return solveLeanOnFlatDeg(book, support, side)
+  }
+
+  const maxDeg = LEAN_DEG_MAX
+  const g = Math.max(0, Number(gap) || 0)
+  if (leanTipReachPx(book, maxDeg) < g - 0.5) return null
+
+  let lo = 0
+  let hi = maxDeg
+  for (let i = 0; i < 28; i++) {
+    const mid = (lo + hi) / 2
+    if (leanTipReachPx(book, mid) >= g) hi = mid
+    else lo = mid
+  }
+  return Math.max(0, Math.min(maxDeg, hi))
+}
+
+/** 当前侧倾角：按与邻书真实几何动态计算 */
+function leanAngleDeg(book) {
+  const stance = bookStance(book)
+  if (stance !== 'leanLeft' && stance !== 'leanRight') return 0
+  const side = stance === 'leanLeft' ? 'left' : 'right'
+  const list = books.value
+  const support = leanSupportBook(book, side, list)
+  const gap = leanSupportGap(book, side, list)
+  if (!Number.isFinite(gap) || gap < -1) return 0
+  if (!support && side === 'right') return 0
+  const solved = solveLeanAngleDeg(book, support, gap)
+  return solved == null ? 0 : solved
+}
+
+/** 竖立支撑的自然侧倾目标角（平躺走顶角几何，不走此值） */
+function preferredLeanDeg(support) {
+  if (support && bookStance(support) === 'flat') return 0
+  return 10
+}
+
+/**
+ * 只移动正在侧倾的书：
+ * - 靠平躺：底边贴近平躺端（小缝），书身搁上顶角
+ * - 靠竖立：底边空隙 = tipReach(目标角)，书脊顶搁上侧棱
+ * 不推动邻书，并夹紧避免底边重叠。
+ */
+function settleLeanerToSupport(list, book) {
+  if (mode.value !== 'upright') return
+  const stance = bookStance(book)
+  if (stance !== 'leanLeft' && stance !== 'leanRight') return
+  const side = stance === 'leanLeft' ? 'left' : 'right'
+  const support = leanSupportBook(book, side, list)
+  const foot = bookFootprint(book)
+  const vw = Math.max(8, Number(book.spineWidth) || 18)
+  const { prev, next } = spatialNeighbors(book, list)
+
+  // —— 斜靠平躺：底边空隙 = flatLeanNeedGap(目标角)，书缘搁顶角、不切进 ——
+  if (support && bookStance(support) === 'flat') {
+    const flatH = leanSupportContactHeight(support)
+    const need = Math.max(
+      2,
+      Math.ceil(flatLeanNeedGapPx(book, LEAN_FLAT_TARGET_DEG, flatH))
+    )
+    if (stance === 'leanLeft') {
+      let x = bookVisualRight(support) + need
+      const maxX = next
+        ? (Number(next.shelfX) || 0) - foot
+        : Number.POSITIVE_INFINITY
+      x = Math.min(maxX, x)
+      book.shelfX = Math.round(Math.max(SHELF_WALL_X, x))
+      return
+    }
+    // leanRight onto flat
+    let x = bookVisualLeft(support) - need - vw
+    const minX = prev
+      ? (Number(prev.shelfX) || 0) + bookFootprint(prev)
+      : SHELF_WALL_X
+    x = Math.max(minX, x)
+    book.shelfX = Math.round(x)
+    return
+  }
+
+  const prefer = preferredLeanDeg(support)
+  const need = Math.max(2, Math.ceil(leanTipReachPx(book, prefer)))
+
   if (stance === 'leanRight') {
-    const right =
-      mode.value === 'upright'
-        ? spatialNeighbors(book, books.value).next
-        : books.value[index + 1]
-    if (right && bookStance(right) === 'flat') return LEAN_DEG_ON_FLAT
-    return LEAN_DEG
+    if (!support) return
+    const supportL = bookVisualLeft(support)
+    let x = supportL - need - vw
+    const minX = prev
+      ? (Number(prev.shelfX) || 0) + bookFootprint(prev)
+      : SHELF_WALL_X
+    const maxX = (Number(support.shelfX) || 0) - foot
+    if (minX > maxX) x = maxX
+    else x = Math.max(minX, Math.min(maxX, x))
+    book.shelfX = Math.round(x)
+    return
   }
-  return 0
+
+  // leanLeft onto upright / wall
+  if (support) {
+    const supportR = bookVisualRight(support)
+    let x = supportR + need
+    const minX = (Number(support.shelfX) || 0) + bookFootprint(support)
+    const maxX = next
+      ? (Number(next.shelfX) || 0) - foot
+      : Number.POSITIVE_INFINITY
+    if (minX > maxX) x = minX
+    else x = Math.max(minX, Math.min(maxX, x))
+    book.shelfX = Math.round(x)
+    return
+  }
+  const maxX = next ? (Number(next.shelfX) || 0) - foot : Number.POSITIVE_INFINITY
+  book.shelfX = Math.round(Math.min(maxX, SHELF_WALL_X + need))
+}
+
+function canLeanToward(book, side, list) {
+  const support = leanSupportBook(book, side, list)
+  if (side === 'left' && !support) {
+    const row = booksOnSameRow(book, list)
+    if (row[0]?.id !== book.id) return false
+    const gap = leanSupportGap(book, side, list)
+    return solveLeanAngleDeg(book, null, gap) != null
+  }
+  if (!support || !isLeanSupport(support)) return false
+  // 平躺支撑：贴端斜靠，允许当前空隙略紧（settle 会贴齐）
+  if (bookStance(support) === 'flat') return true
+  const gap = leanSupportGap(book, side, list)
+  if (!Number.isFinite(gap) || gap < -1) return false
+  return solveLeanAngleDeg(book, support, gap) != null
+}
+
+/** 把已侧倾的书按支撑几何重新贴靠（加载/拖放后纠偏悬空） */
+function settleAllLeaningBooks(list) {
+  if (mode.value !== 'upright') return list
+  const leaners = list.filter((b) => {
+    const s = bookStance(b)
+    return s === 'leanLeft' || s === 'leanRight'
+  })
+  // 先右倾从右往左、左倾从左往右，减少互相挤压
+  leaners
+    .filter((b) => bookStance(b) === 'leanRight')
+    .sort((a, b) => (Number(b.shelfX) || 0) - (Number(a.shelfX) || 0))
+    .forEach((b) => settleLeanerToSupport(list, b))
+  leaners
+    .filter((b) => bookStance(b) === 'leanLeft')
+    .sort((a, b) => (Number(a.shelfX) || 0) - (Number(b.shelfX) || 0))
+    .forEach((b) => settleLeanerToSupport(list, b))
+  return list
 }
 
 /**
  * 侧倾必须朝有依靠的一侧倒下（物理常识）：
- * - 左倾：左侧有书，或贴近书架左端
- * - 右倾：右侧必须有书（右侧空白不能当墙）
+ * - 左倾：左侧有书，或本层最左靠墙且够得着
+ * - 右倾：右侧必须有书且书脊顶够得着
  */
 function canLeanLeftAt(idx, list) {
   if (idx < 0 || idx >= list.length) return false
-  if (mode.value === 'upright') {
-    const book = list[idx]
-    const { prev } = spatialNeighbors(book, list)
-    if (prev) return isLeanSupport(prev)
-    return (Number(book.shelfX) || 0) <= 24
-  }
+  if (mode.value === 'upright') return canLeanToward(list[idx], 'left', list)
   return idx === 0 || isLeanSupport(list[idx - 1])
 }
 
 function canLeanRightAt(idx, list) {
   if (idx < 0 || idx >= list.length) return false
-  if (mode.value === 'upright') {
-    const { next } = spatialNeighbors(list[idx], list)
-    return !!next && isLeanSupport(next)
-  }
+  if (mode.value === 'upright') return canLeanToward(list[idx], 'right', list)
   return isLeanSupport(list[idx + 1])
 }
 
@@ -1200,8 +1402,22 @@ function canSetStance(book, stance) {
 
 function stanceDisabledReason(book, stance) {
   if (canSetStance(book, stance)) return ''
-  if (stance === 'leanLeft') return '左侧没有可倚靠的书或书架左端，无法左倾'
-  if (stance === 'leanRight') return '右侧没有可倚靠的书，无法右倾'
+  if (stance === 'leanLeft' || stance === 'leanRight') {
+    const side = stance === 'leanLeft' ? 'left' : 'right'
+    const list = userBooks.value
+    const support = leanSupportBook(book, side, list)
+    if (stance === 'leanRight' && !support) return '右侧没有可倚靠的书，无法右倾'
+    if (stance === 'leanLeft' && !support) {
+      const row = booksOnSameRow(book, list)
+      if (row[0]?.id !== book.id) return '左侧没有可倚靠的书或书架左端，无法左倾'
+    }
+    const gap = leanSupportGap(book, side, list)
+    if (gap < -1) return '与邻书底边重叠，请先分开再倾斜'
+    if (!Number.isFinite(gap) || solveLeanAngleDeg(book, support, gap) == null) {
+      return '离支撑太远，侧倾够不着，会摔倒'
+    }
+    return stance === 'leanLeft' ? '无法左倾' : '无法右倾'
+  }
   return ''
 }
 
@@ -1216,11 +1432,11 @@ async function resolveUnstableLeans() {
     const book = list[i]
     const s = book.stance || 'upright'
     let next = s
+    // 失稳（无支撑或够不着）→ 摔倒平躺
     if (s === 'leanLeft' && !canLeanLeftAt(i, list)) next = 'flat'
     if (s === 'leanRight' && !canLeanRightAt(i, list)) next = 'flat'
     if (next !== s) changed.push({ book, stance: next })
   }
-  if (!changed.length) return
   for (const { book, stance } of changed) {
     const idx = userBooks.value.findIndex((b) => b.id === book.id)
     if (idx < 0) continue
@@ -1232,12 +1448,20 @@ async function resolveUnstableLeans() {
       console.warn('resolve lean failed', e)
     }
   }
+  // 侧倾书按支撑几何重新贴靠（消除悬空/大缝）；失稳变平躺时再消底边重叠
   const layoutList = userBooks.value.map((b) => ({ ...b }))
   const before = new Map(layoutList.map((b) => [b.id, Number(b.shelfX) || 0]))
-  resolveAllRowOverlaps(layoutList)
+  settleAllLeaningBooks(layoutList)
+  if (changed.some((c) => c.stance === 'flat')) {
+    resolveAllRowOverlaps(layoutList)
+  }
   const rebuilt = rebuildBooksByShelf(layoutList)
+  const moved = rebuilt.some(
+    (b) => (Number(b.shelfX) || 0) !== (before.get(b.id) || 0)
+  )
+  if (!changed.length && !moved) return
   userBooks.value = rebuilt
-  if (rebuilt.some((b) => (Number(b.shelfX) || 0) !== (before.get(b.id) || 0))) {
+  if (moved) {
     try {
       await persistShelfLayout(rebuilt)
     } catch (e) {
@@ -1256,28 +1480,36 @@ async function setBookStance(book, stance) {
   activateBook(book.id)
   menuId.value = null
   const idx = userBooks.value.findIndex((b) => b.id === book.id)
-  if (idx >= 0) {
-    const next = { ...userBooks.value[idx], stance }
-    userBooks.value.splice(idx, 1, next)
+  if (idx < 0) return
+  const next = { ...userBooks.value[idx], stance }
+  userBooks.value.splice(idx, 1, next)
+  try {
+    if (next.bookId) await updateSimBook(next.bookId, { stance })
+  } catch (e) {
+    console.warn('save stance failed', e)
+    ElMessage.error('摆放保存失败')
+  }
+
+  const list = userBooks.value.map((b) => ({ ...b }))
+  const row = Math.max(0, Number(next.shelfRow) || 0)
+  const target = list.find((b) => b.id === next.id)
+
+  if ((stance === 'leanLeft' || stance === 'leanRight') && target) {
+    // 只挪本册到「书脊顶刚好搁上」的自然距离；不推邻书
+    settleLeanerToSupport(list, target)
+    userBooks.value = rebuildBooksByShelf(list)
     try {
-      if (next.bookId) await updateSimBook(next.bookId, { stance })
+      await persistShelfLayout(userBooks.value)
     } catch (e) {
-      console.warn('save stance failed', e)
-      ElMessage.error('摆放保存失败')
+      console.warn('persist after lean settle failed', e)
     }
-    // 平躺/展陈变宽后推开邻书，避免重叠
-    const list = userBooks.value.map((b) => ({ ...b }))
-    const row = Math.max(0, Number(next.shelfRow) || 0)
-    const before = new Map(list.map((b) => [b.id, Number(b.shelfX) || 0]))
+  } else if (stance === 'flat' || stance === 'showcase') {
     resolveRowOverlaps(list, row)
-    const rebuilt = rebuildBooksByShelf(list)
-    userBooks.value = rebuilt
-    if (rebuilt.some((b) => (Number(b.shelfX) || 0) !== (before.get(b.id) || 0))) {
-      try {
-        await persistShelfLayout(rebuilt)
-      } catch (e) {
-        console.warn('persist after stance failed', e)
-      }
+    userBooks.value = rebuildBooksByShelf(list)
+    try {
+      await persistShelfLayout(userBooks.value)
+    } catch (e) {
+      console.warn('persist after stance failed', e)
     }
   }
   await resolveUnstableLeans()
@@ -1350,45 +1582,41 @@ function spineUrl(book) {
   return url.includes('?') ? `${url}&v=spine9` : `${url}?v=spine9`
 }
 
-/** 书顶水平偏移（rotateZ）≈ h·sinθ */
-function leanTipX(book, index) {
-  const deg = leanAngleDeg(book, index) || LEAN_DEG
-  return Math.ceil(book.spineHeight * Math.sin((deg * Math.PI) / 180))
+/** 书顶水平伸出（与 leanTipReachPx 一致） */
+function leanTipX(book) {
+  return Math.ceil(leanTipReachPx(book, leanAngleDeg(book)))
 }
 
 /**
- * 与下一本间距：平躺贴紧；展陈/竖立按 tip 靠到侧棱
+ * 非 upright 流式排布时的间距；upright 绝对定位不用此值（--lean-gap 置 0）
  */
 function leanGapAfter(book, index) {
   const next = books.value[index + 1]
   if (!next) return 1
-  // 跨层不是并排邻书，不必为侧倾预留间距
   if (mode.value === 'upright' && !sameUprightRow(index, index + 1)) return 1
   const a = bookStance(book)
   const b = bookStance(next)
-  const tipA = leanTipX(book, index)
-  const tipB = leanTipX(next, index + 1)
+  const tipA = leanTipX(book)
+  const tipB = leanTipX(next)
 
-  // 平躺：按抬起量留最小缝，避免底角叠进平躺，又不撑出大空档
   if (a === 'leanRight' && b === 'flat') {
-    const deg = leanAngleDeg(book, index) || LEAN_DEG
+    const deg = leanAngleDeg(book)
     return Math.max(3, Math.ceil(book.spineWidth * Math.sin((deg * Math.PI) / 180)))
   }
   if (a === 'flat' && b === 'leanLeft') {
-    const deg = leanAngleDeg(next, index + 1) || LEAN_DEG
+    const deg = leanAngleDeg(next)
     return Math.max(3, Math.ceil(next.spineWidth * Math.sin((deg * Math.PI) / 180)))
   }
   if (a === 'leanLeft' && b === 'flat') {
-    const deg = leanAngleDeg(book, index) || LEAN_DEG
+    const deg = leanAngleDeg(book)
     return Math.max(3, Math.ceil(book.spineWidth * Math.sin((deg * Math.PI) / 180)))
   }
   if (a === 'flat' && b === 'leanRight') {
-    const deg = leanAngleDeg(next, index + 1) || LEAN_DEG
+    const deg = leanAngleDeg(next)
     return Math.max(3, Math.ceil(next.spineWidth * Math.sin((deg * Math.PI) / 180)))
   }
   if (a === 'flat' || b === 'flat') return 2
 
-  // 展陈全高：书脊顶到侧棱即可，间距 ≈ tip（看起来仍是靠在一起）
   if (a === 'leanRight' && b === 'showcase') return Math.max(4, Math.round(tipA * 0.92))
   if (a === 'showcase' && b === 'leanLeft') return Math.max(4, Math.round(tipB * 0.92))
   if (a === 'leanLeft' && b === 'showcase') return Math.max(4, Math.round(tipA * 0.5))
@@ -1438,8 +1666,8 @@ function bookCssVars(book, index = 0) {
   const flatH = Math.max(12, book.spineWidth)
   const leanGap = leanGapAfter(book, index)
   const pad = sidePad(book, index)
-  const leanDeg = leanAngleDeg(book, index)
-  // 抬起 = 远底角下沉量，旋转后最低点刚好落在搁板上（紧贴，不被裁切/遮挡）
+  const leanDeg = leanAngleDeg(book)
+  // 外底角下沉量：抬起后旋转，最低点贴搁板；shelfX 不变
   const leanLift =
     stance === 'leanLeft' || stance === 'leanRight'
       ? Math.ceil(book.spineWidth * Math.sin((leanDeg * Math.PI) / 180))
@@ -2018,7 +2246,6 @@ function ownerHint(book) {
     filter: drop-shadow(0 16px 28px rgba(20, 20, 30, 0.28));
     will-change: transform;
 
-    .stance-pin,
     .stance-pop {
       opacity: 0;
       pointer-events: none;
@@ -2100,7 +2327,7 @@ function ownerHint(book) {
 }
 
 /*
- * 倾斜：先抬起 lean-lift 再旋转，整本四边形在搁板之上，最低点紧贴搁板线（不被裁切/遮挡）。
+ * 倾斜：绕外侧底角旋转并 lean-lift，贴邻书底边不挪 shelfX。
  */
 .book.stance-leanLeft .book-motion {
   left: 0;
@@ -2227,65 +2454,7 @@ function ownerHint(book) {
   transform: translate3d(0, -10px, 0);
 }
 
-/* ===== 书脊内部锚点：水平居中、靠上 ===== */
-.stance-pin {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 6px;
-  margin-left: auto;
-  margin-right: auto;
-  width: clamp(14px, calc(var(--bw) * 0.72), 20px);
-  height: clamp(14px, calc(var(--bw) * 0.72), 20px);
-  border: 0;
-  border-radius: 50%;
-  background: rgba(40, 40, 44, 0.88);
-  color: #fff;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  pointer-events: auto;
-  z-index: 130;
-  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
-  -webkit-tap-highlight-color: transparent;
-  touch-action: manipulation;
-  /* 不用 translate 居中，避免被父级 transform 带偏 */
-  transform: none;
-
-  &::before {
-    content: '';
-    position: absolute;
-    inset: -8px;
-  }
-
-  svg {
-    width: 55%;
-    height: 55%;
-    pointer-events: none;
-  }
-
-  &:hover,
-  .book.menu-open & {
-    background: rgba(20, 20, 24, 0.96);
-  }
-}
-
-.book.stance-flat .stance-pin {
-  top: 0;
-  bottom: 0;
-  margin-top: auto;
-  margin-bottom: auto;
-  width: 16px;
-  height: 16px;
-}
-
-.book.stance-showcase .stance-pin {
-  top: 8px;
-  width: 20px;
-  height: 20px;
-}
-
-/* ===== 点击图标后的摆放菜单（浮在书上方） ===== */
+/* ===== 右键摆放菜单（浮在书上方） ===== */
 .stance-pop {
   position: absolute;
   left: 50%;
