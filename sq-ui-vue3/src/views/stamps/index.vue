@@ -156,32 +156,53 @@
               <el-button :disabled="!currentCrop?.initialQuad" @click="resetQuad">重置框选</el-button>
               <el-button :disabled="!currentFile" @click="addManualStamp">新增框选</el-button>
             </el-form-item>
+            <el-form-item label="朝向">
+              <div class="orient-btns">
+                <el-button :disabled="!currentCrop?.previewUrl" :loading="warping" @click="rotatePreview(-1)">
+                  逆时针 90°
+                </el-button>
+                <el-button :disabled="!currentCrop?.previewUrl" :loading="warping" @click="rotatePreview(1)">
+                  顺时针 90°
+                </el-button>
+                <el-button :disabled="!currentCrop?.previewUrl" :loading="warping" @click="rotatePreview(2)">
+                  旋转 180°
+                </el-button>
+              </div>
+            </el-form-item>
             <p class="crop-hint">
-              多枚时左侧一次框出全部，点选可微调；核对无误后点「全部入库」一次写入。
+              多选后请用底部「上一张 / 下一张」逐张调框选和朝向，全部核对完再点「全部入库」。
+              同一张图里的多枚可点左侧黄框切换。
               <template v-if="currentCrop?.detectEngine">
                 （{{ currentCrop.detectEngine.startsWith('local') ? '本地识别' : '模型检测' }}）
               </template>
               <template v-if="sameFileQuads.length > 1">
                 （本图共 {{ sameFileQuads.length }} 枚）
               </template>
-              原图会单独保留。
             </p>
           </el-form>
         </div>
       </div>
       <template #footer>
         <span class="dialog-foot">
-          <span v-if="readyCropCount > 1" class="queue-tip">
-            将入库 {{ readyCropCount }} 枚
+          <span class="queue-nav" v-if="queueSize > 1">
+            <el-button :disabled="!canGoPrev || detecting || saving" @click="goQueue(-1)">上一张</el-button>
+            <span class="queue-tip">{{ queuePosLabel }}</span>
+            <el-button :disabled="!canGoNext || detecting || saving" type="primary" plain @click="goQueue(1)">
+              下一张
+            </el-button>
           </span>
+          <span v-else-if="readyCropCount + pendingDetectCount > 1" class="queue-tip">
+            将入库 {{ readyCropCount + pendingDetectCount }} 枚
+          </span>
+          <span class="dialog-foot-spacer" />
           <el-button @click="cropVisible = false">取消</el-button>
           <el-button
             type="primary"
-            :loading="saving || warping"
-            :disabled="!readyCropCount"
+            :loading="saving || warping || detecting"
+            :disabled="!readyCropCount && !pendingDetectCount"
             @click="confirmAll"
           >
-            {{ readyCropCount > 1 ? `全部入库（${readyCropCount}）` : '确认入库' }}
+            {{ confirmLabel }}
           </el-button>
         </span>
       </template>
@@ -214,6 +235,40 @@
         <el-form-item label="备注">
           <el-input v-model="editForm.remark" type="textarea" :rows="2" />
         </el-form-item>
+        <el-form-item label="材质">
+          <div class="fx-edit-row">
+            <el-checkbox v-model="editForm.fxGloss">反光</el-checkbox>
+            <el-checkbox v-model="editForm.fxEmboss">轻微凹凸</el-checkbox>
+            <el-checkbox v-model="editForm.fxPin">针打微孔</el-checkbox>
+          </div>
+          <p class="fx-edit-hint">默认全关；按邮票实际质感自行勾选。</p>
+        </el-form-item>
+        <template v-if="editForm.fxPin">
+          <el-form-item label="微孔内容">
+            <el-input
+              v-model="editForm.pinText"
+              maxlength="32"
+              show-word-limit
+              placeholder="例如：中国邮政 / 志号文字"
+            />
+            <p class="fx-edit-hint">票面斜向针打显示的文字；紫外灯下更明显。</p>
+          </el-form-item>
+          <el-form-item label="斜向角度">
+            <div class="pin-cfg-row">
+              <el-slider v-model="editForm.pinAngle" :min="12" :max="75" :step="1" show-input />
+            </div>
+          </el-form-item>
+          <el-form-item label="微孔疏密">
+            <div class="pin-cfg-row">
+              <el-slider v-model="editForm.pinDensity" :min="0.15" :max="1" :step="0.01" :format-tooltip="formatPinDensity" />
+            </div>
+          </el-form-item>
+          <el-form-item label="相位偏移">
+            <div class="pin-cfg-row">
+              <el-slider v-model="editForm.pinPhase" :min="0" :max="0.99" :step="0.01" />
+            </div>
+          </el-form-item>
+        </template>
       </el-form>
       <template #footer>
         <el-button @click="editVisible = false">取消</el-button>
@@ -276,7 +331,14 @@ import {
   removeMyStamp,
   updateMyStamp
 } from '@/api/stamps/mine'
-import { applyManualQuadCrop, autoCropStamps, revokeCropPreview } from '@/utils/stampAutoCrop'
+import { defaultPinCfg, normalizePinCfg, serializePinCfg } from '@/utils/stampCard3d'
+import {
+  applyManualQuadCrop,
+  autoCropStamps,
+  normalizeCropBlob,
+  revokeCropPreview,
+  rotateCropResult
+} from '@/utils/stampAutoCrop'
 import StampQuadEditor from '@/components/StampQuadEditor/index.vue'
 
 // 3D 查看依赖 three；勿同步引入，否则 Vite deps 缓存异常时整页路由加载失败
@@ -332,6 +394,27 @@ const sameFileActiveIndex = computed(() => {
 const readyCropCount = computed(
   () => cropQueue.value.filter((x) => x?.crop?.blob || x?.crop?.editQuad?.length === 4).length
 )
+/** 队列中尚未识别的原图数（多选上传时常见） */
+const pendingDetectCount = computed(
+  () => cropQueue.value.filter((x) => x?.file && !x?.crop).length
+)
+const confirmLabel = computed(() => {
+  const ready = readyCropCount.value
+  const pending = pendingDetectCount.value
+  if (pending > 0 && ready + pending > 1) {
+    return `全部入库（${ready + pending}）`
+  }
+  if (ready > 1) return `全部入库（${ready}）`
+  return '确认入库'
+})
+const queueSize = computed(() => cropQueue.value.length)
+const queuePosLabel = computed(() => {
+  const n = queueSize.value
+  if (n <= 1) return ''
+  return `第 ${cropIndex.value + 1} / ${n} 张`
+})
+const canGoPrev = computed(() => cropIndex.value > 0)
+const canGoNext = computed(() => cropIndex.value < cropQueue.value.length - 1)
 
 const cropVisible = ref(false)
 const detecting = ref(false)
@@ -358,8 +441,19 @@ const editForm = reactive({
   issueYear: undefined,
   remark: '',
   setId: null,
+  fxGloss: false,
+  fxEmboss: false,
+  fxPin: false,
+  pinText: defaultPinCfg().text,
+  pinAngle: defaultPinCfg().angle,
+  pinDensity: defaultPinCfg().density,
+  pinPhase: defaultPinCfg().phase,
   _hadSet: false
 })
+
+function formatPinDensity(v) {
+  return `${Math.round(Number(v) * 100)}%`
+}
 
 const inspectStamp = ref(null)
 
@@ -498,7 +592,19 @@ async function onFilesPicked(e) {
   // 队列项：{ file, crop? }；多枚时会拆成多条已识别结果
   cropQueue.value = files.map((file) => ({ file, crop: null }))
   cropIndex.value = 0
+  if (files.length > 1) {
+    ElMessage.info(`已选 ${files.length} 张，请逐张核对后再全部入库`)
+  }
   await openCropAt(0)
+}
+
+/** 多选队列：上一张 / 下一张（未识别的会自动识别） */
+async function goQueue(delta) {
+  if (detecting.value || saving.value) return
+  stashCurrentDraft()
+  const next = cropIndex.value + delta
+  if (next < 0 || next >= cropQueue.value.length) return
+  await openCropAt(next)
 }
 
 function queueItemTitle(item) {
@@ -517,6 +623,20 @@ function ensureSourcePreview(file) {
   sourceUrlOwner = file
 }
 
+/** 从 blob 重建预览，避免切队列时 blob URL 被误 revoke 后裂图 */
+function reviveCropPreview(crop) {
+  if (!crop?.blob) return false
+  if (crop.previewUrl) {
+    try {
+      URL.revokeObjectURL(crop.previewUrl)
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  crop.previewUrl = URL.createObjectURL(crop.blob)
+  return true
+}
+
 async function openCropAt(index) {
   if (index < 0 || index >= cropQueue.value.length) {
     cropVisible.value = false
@@ -528,45 +648,102 @@ async function openCropAt(index) {
   const item = cropQueue.value[index]
   currentFile.value = item.file
   ensureSourcePreview(item.file)
-  draftTitle.value = queueItemTitle(item)
-  draftCatalog.value = ''
-  draftYear.value = undefined
+  loadItemDraft(item)
   cropVisible.value = true
   if (item.crop) {
-    if (currentCrop.value && currentCrop.value !== item.crop) revokeCropPreview(currentCrop.value)
+    // 只切换引用，绝不 revoke 其它队列项
     currentCrop.value = item.crop
     detecting.value = false
+    if (item.crop.blob) {
+      reviveCropPreview(item.crop)
+    } else if (item.crop.editQuad?.length === 4) {
+      await applyQuadPreview(item.crop.editQuad)
+    }
     return
   }
   await runAutoDetect()
+}
+
+/**
+ * 识别队列某一项；一图多枚时会拆成多条。
+ * @returns {number} 本项拆出的枚数
+ */
+async function detectQueueItemAt(qIndex, { silent = false } = {}) {
+  const item = cropQueue.value[qIndex]
+  if (!item?.file) return 0
+  if (item.crop?.blob || item.crop?.editQuad?.length === 4) return 1
+
+  const { items } = await autoCropStamps(item.file)
+  if (!items?.length) throw new Error(`未识别到票面：${item.file.name || '未命名'}`)
+
+  if (items.length === 1) {
+    item.crop = items[0]
+    if (!item.draftTitle) item.draftTitle = queueItemTitle(item)
+    return 1
+  }
+
+  const expanded = items.map((crop, i) => ({
+    file: item.file,
+    crop,
+    draftTitle: item.draftTitle || undefined,
+    draftCatalog: item.draftCatalog,
+    draftYear: item.draftYear
+  }))
+  // 补默认标题
+  expanded.forEach((row, i) => {
+    if (!row.draftTitle) row.draftTitle = queueItemTitle(row)
+  })
+  cropQueue.value.splice(qIndex, 1, ...expanded)
+  if (!silent) {
+    ElMessage.success(`识别到 ${items.length} 枚，请拖四角核对后入库`)
+  }
+  return items.length
 }
 
 async function runAutoDetect() {
   const qIndex = cropIndex.value
   const item = cropQueue.value[qIndex]
   if (!item?.file) return
-  if (currentCrop.value) revokeCropPreview(currentCrop.value)
+  // 切换识别时不要 revoke 当前预览：它可能属于队列里另一张还要回来看
   currentCrop.value = null
   ensureSourcePreview(item.file)
   detecting.value = true
   try {
-    const { items } = await autoCropStamps(item.file)
-    if (!items?.length) throw new Error('未识别到票面')
-    if (items.length === 1) {
-      item.crop = items[0]
-      currentCrop.value = items[0]
-      draftTitle.value = queueItemTitle(item)
-      return
+    await detectQueueItemAt(qIndex)
+    const cur = cropQueue.value[cropIndex.value]
+    currentCrop.value = cur?.crop || null
+    if (cur) {
+      draftTitle.value = cur.draftTitle || queueItemTitle(cur)
+      draftCatalog.value = cur.draftCatalog || ''
+      draftYear.value = cur.draftYear ?? undefined
     }
-    // 一图多枚：拆入队列，按阅读顺序逐枚确认
-    const expanded = items.map((crop) => ({ file: item.file, crop }))
-    cropQueue.value.splice(qIndex, 1, ...expanded)
-    currentCrop.value = expanded[0].crop
-    draftTitle.value = queueItemTitle(expanded[0])
-    ElMessage.success(`识别到 ${items.length} 枚，请拖四角核对后逐枚入库`)
   } catch (err) {
     ElMessage.error(err?.message || '自动识别失败，请换一张更清晰的票面图')
     currentCrop.value = null
+  } finally {
+    detecting.value = false
+  }
+}
+
+/** 多选上传时：把队列里还没识别的原图全部跑完再入库 */
+async function ensureAllQueueDetected() {
+  detecting.value = true
+  try {
+    let i = 0
+    while (i < cropQueue.value.length) {
+      const item = cropQueue.value[i]
+      if (!item?.file) {
+        i++
+        continue
+      }
+      if (item.crop?.blob || item.crop?.editQuad?.length === 4) {
+        i++
+        continue
+      }
+      const n = await detectQueueItemAt(i, { silent: true })
+      // 一图多枚会拉长队列，从下一项继续
+      i += Math.max(1, n)
+    }
   } finally {
     detecting.value = false
   }
@@ -612,8 +789,9 @@ function onSelectSiblingQuad(siblingIdx) {
   ensureSourcePreview(item.file)
   currentCrop.value = item.crop
   loadItemDraft(item)
-  // 若该枚尚无预览（例如刚新增框），补一次
-  if (item.crop?.editQuad?.length === 4 && !item.crop.previewUrl) {
+  if (item.crop?.blob) {
+    reviveCropPreview(item.crop)
+  } else if (item.crop?.editQuad?.length === 4) {
     applyQuadPreview(item.crop.editQuad)
   }
 }
@@ -768,9 +946,23 @@ async function skipCurrent() {
 /** 同一原图多枚入库时复用已上传的 originalUrl，避免重复覆盖语义 */
 const originalUploadCache = new WeakMap()
 
+async function rotatePreview(turnsCW) {
+  const crop = currentCrop.value
+  if (!crop?.previewUrl && !crop?.blob) return
+  warping.value = true
+  try {
+    await rotateCropResult(crop, turnsCW)
+  } catch (e) {
+    ElMessage.warning(e?.message || '旋转失败')
+  } finally {
+    warping.value = false
+  }
+}
+
 async function prepareCropBlob(file, done) {
-  if (file && done.manualCorrected && done.editQuad?.length === 4) {
-    const hi = await applyManualQuadCrop(file, done.editQuad, { maxEdge: 3200 })
+  // 手动旋转过的票面直接入库，不再按四角重算（否则会丢掉朝向）
+  if (!done.orientationFixed && file && done.manualCorrected && done.editQuad?.length === 4) {
+    const hi = await applyManualQuadCrop(file, done.editQuad, { maxEdge: 3200, longEdge: 1600 })
     if (done.previewUrl) URL.revokeObjectURL(done.previewUrl)
     done.blob = hi.blob
     done.previewUrl = hi.previewUrl
@@ -782,8 +974,8 @@ async function prepareCropBlob(file, done) {
       done.sourceName = (done.sourceName || 'stamp').replace(/\.[^.]+$/, '') + '.png'
     }
   }
-  if (!done.blob && done.editQuad?.length === 4 && file) {
-    const hi = await applyManualQuadCrop(file, done.editQuad, { maxEdge: 3200 })
+  if (!done.orientationFixed && !done.blob && done.editQuad?.length === 4 && file) {
+    const hi = await applyManualQuadCrop(file, done.editQuad, { maxEdge: 3200, longEdge: 1600 })
     done.blob = hi.blob
     done.previewUrl = hi.previewUrl
     done.width = hi.width
@@ -795,6 +987,23 @@ async function prepareCropBlob(file, done) {
     }
   }
   if (!done.blob) throw new Error('票面尚未生成，请稍候或拖动四角')
+  // 服务端/本地裁切统一长边，列表与详情视觉规格一致
+  const norm = await normalizeCropBlob(done.blob, { longEdge: 1600 })
+  if (norm?.blob && norm.previewUrl) {
+    if (done.previewUrl) URL.revokeObjectURL(done.previewUrl)
+    done.blob = norm.blob
+    done.previewUrl = norm.previewUrl
+    done.width = norm.width
+    done.height = norm.height
+    done.hasTransparent = !!norm.hasTransparent
+    if (norm.hasTransparent && done.sourceName && !/\.png$/i.test(done.sourceName)) {
+      done.sourceName = done.sourceName.replace(/\.[^.]+$/, '') + '.png'
+    }
+  } else if (norm?.blob) {
+    done.blob = norm.blob
+    done.width = norm.width
+    done.height = norm.height
+  }
 }
 
 async function saveQueueItem(item, setCtx) {
@@ -842,18 +1051,25 @@ function resolveBatchSetTitle(pending) {
   return base || '未命名套票'
 }
 
-/** 一次入库队列中全部已识别票面 */
+/** 一次入库队列中全部票面（含多选尚未识别的原图） */
 async function confirmAll() {
   stashCurrentDraft()
-  const pending = cropQueue.value.filter((x) => x?.crop?.blob || x?.crop?.editQuad?.length === 4)
-  if (!pending.length) {
-    ElMessage.warning('请等待自动识别完成')
-    return
-  }
   saving.value = true
   warping.value = true
   let ok = 0
   try {
+    // 多选文件时原先只识别了第一张；入库前补跑其余
+    if (pendingDetectCount.value > 0) {
+      ElMessage.info(`正在识别剩余 ${pendingDetectCount.value} 张原图…`)
+      await ensureAllQueueDetected()
+    }
+
+    const pending = cropQueue.value.filter((x) => x?.crop?.blob || x?.crop?.editQuad?.length === 4)
+    if (!pending.length) {
+      ElMessage.warning('没有可入库的票面，请先完成识别')
+      return
+    }
+
     let setCtx = null
     if (pending.length > 1) {
       const created = await addMyStampSet({ title: resolveBatchSetTitle(pending) })
@@ -880,12 +1096,12 @@ async function confirmAll() {
     await loadList()
   } catch (e) {
     if (e?.message) ElMessage.error(ok ? `已入库 ${ok} 枚后失败：${e.message}` : e.message)
-    // 失败时刷新列表，保留未入库项继续改
     await loadSets()
     await loadList()
   } finally {
     warping.value = false
     saving.value = false
+    detecting.value = false
   }
 }
 
@@ -935,6 +1151,14 @@ function editMeta(item) {
   editForm.issueYear = item.issueYear || undefined
   editForm.remark = item.remark || ''
   editForm.setId = item.setId || null
+  editForm.fxGloss = item.fxGloss === '1' || item.fxGloss === 1
+  editForm.fxEmboss = item.fxEmboss === '1' || item.fxEmboss === 1
+  editForm.fxPin = item.fxPin === '1' || item.fxPin === 1
+  const pin = normalizePinCfg(item.fxPinCfg)
+  editForm.pinText = pin.text
+  editForm.pinAngle = pin.angle
+  editForm.pinDensity = pin.density
+  editForm.pinPhase = pin.phase
   editForm._hadSet = !!item.setId
   editVisible.value = true
 }
@@ -965,7 +1189,18 @@ async function saveEdit() {
       title: editForm.title,
       catalogNo: editForm.catalogNo,
       issueYear: editForm.issueYear,
-      remark: editForm.remark
+      remark: editForm.remark,
+      fxGloss: editForm.fxGloss ? '1' : '0',
+      fxEmboss: editForm.fxEmboss ? '1' : '0',
+      fxPin: editForm.fxPin ? '1' : '0',
+      fxPinCfg: editForm.fxPin
+        ? serializePinCfg({
+            text: editForm.pinText,
+            angle: editForm.pinAngle,
+            density: editForm.pinDensity,
+            phase: editForm.pinPhase
+          })
+        : ''
     }
     if (editForm.setId) {
       payload.setId = editForm.setId
@@ -1125,6 +1360,21 @@ async function onBatchRemove() {
   width: 100%;
   align-items: center;
 }
+.fx-edit-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.fx-edit-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #909399;
+  line-height: 1.4;
+}
+.pin-cfg-row {
+  width: 100%;
+  padding-right: 4px;
+}
 .set-edit-select,
 .assign-select {
   flex: 1;
@@ -1153,8 +1403,10 @@ async function onBatchRemove() {
 }
 .stamp-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 20px 16px;
+  /* 固定列宽，避免远近拍摄像素差导致列表里有大有小 */
+  grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
+  gap: 18px 14px;
+  align-items: stretch;
 }
 .stamp-tile {
   appearance: none;
@@ -1165,6 +1417,7 @@ async function onBatchRemove() {
   cursor: pointer;
   color: inherit;
   position: relative;
+  width: 100%;
   &:hover .stamp-frame {
     transform: translateY(-3px);
   }
@@ -1191,26 +1444,29 @@ async function onBatchRemove() {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 .stamp-frame {
-  /* 只展示抠好的票面，不要底板/边框/棋盘衬底 */
+  /* 统一票槽：同规格票在列表里视觉大小一致，远近拍摄不再影响展示尺寸 */
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 120px;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  min-height: 0;
   background: transparent;
   border: none;
   box-shadow: none;
-  padding: 0;
+  padding: 8px;
+  box-sizing: border-box;
   outline: none;
   transition: transform 0.18s ease;
   img {
     width: auto;
-    max-width: 100%;
     height: auto;
-    max-height: 200px;
+    max-width: 100%;
+    max-height: 100%;
     object-fit: contain;
+    object-position: center;
     display: block;
     background: transparent;
-    filter: none;
   }
 }
 .crop-dialog {
@@ -1257,17 +1513,34 @@ async function onBatchRemove() {
   line-height: 1.5;
   color: #909399;
 }
+.orient-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
 .dialog-foot {
   display: flex;
   width: 100%;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
+  flex-wrap: wrap;
+}
+.dialog-foot-spacer {
+  flex: 1;
+  min-width: 8px;
+}
+.queue-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
 }
 .queue-tip {
-  margin-right: auto;
   font-size: 12px;
   color: #909399;
+  white-space: nowrap;
 }
 @media (max-width: 900px) {
   .crop-dialog {

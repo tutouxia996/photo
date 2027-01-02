@@ -113,6 +113,13 @@ public class BizStampServiceImpl extends ServiceImpl<BizStampMapper, BizStamp> i
         if (StringUtils.isEmpty(stamp.getThumbUrl())) {
             stamp.setThumbUrl(stamp.getImageUrl());
         }
+        // 材质效果默认全关
+        stamp.setFxGloss("1".equals(stamp.getFxGloss()) ? "1" : "0");
+        stamp.setFxEmboss("1".equals(stamp.getFxEmboss()) ? "1" : "0");
+        stamp.setFxPin("1".equals(stamp.getFxPin()) ? "1" : "0");
+        if (!"1".equals(stamp.getFxPin())) {
+            stamp.setFxPinCfg(null);
+        }
         save(stamp);
         if (stamp.getSetId() != null) {
             Map<Long, String> titles = stampSetService.titleMapMine(username, Collections.singletonList(stamp.getSetId()));
@@ -138,6 +145,29 @@ public class BizStampServiceImpl extends ServiceImpl<BizStampMapper, BizStamp> i
         }
         if (stamp.getRemark() != null) {
             existing.setRemark(stamp.getRemark());
+        }
+        if (stamp.getFxGloss() != null) {
+            existing.setFxGloss("1".equals(stamp.getFxGloss()) ? "1" : "0");
+        }
+        if (stamp.getFxEmboss() != null) {
+            existing.setFxEmboss("1".equals(stamp.getFxEmboss()) ? "1" : "0");
+        }
+        boolean clearPinCfg = false;
+        if (stamp.getFxPin() != null) {
+            existing.setFxPin("1".equals(stamp.getFxPin()) ? "1" : "0");
+            if (!"1".equals(existing.getFxPin())) {
+                clearPinCfg = true;
+                existing.setFxPinCfg(null);
+            }
+        }
+        if (stamp.getFxPinCfg() != null) {
+            String cfg = stamp.getFxPinCfg().trim();
+            if (cfg.isEmpty() || "null".equalsIgnoreCase(cfg)) {
+                clearPinCfg = true;
+                existing.setFxPinCfg(null);
+            } else {
+                existing.setFxPinCfg(cfg);
+            }
         }
         if (StringUtils.isNotEmpty(stamp.getImageUrl())) {
             existing.setImageUrl(stamp.getImageUrl());
@@ -170,12 +200,19 @@ public class BizStampServiceImpl extends ServiceImpl<BizStampMapper, BizStamp> i
         existing.setUpdateBy(username);
         existing.setUpdateTime(new Date());
         updateById(existing);
-        // updateById 默认忽略 null，清空套需显式 set
+        // updateById 默认忽略 null，清空套/针打参数需显式 set
+        if (clearSet || clearPinCfg) {
+            LambdaUpdateWrapper<BizStamp> clearUw = new LambdaUpdateWrapper<BizStamp>()
+                    .eq(BizStamp::getStampId, existing.getStampId());
+            if (clearSet) {
+                clearUw.set(BizStamp::getSetId, null).set(BizStamp::getSortInSet, null);
+            }
+            if (clearPinCfg) {
+                clearUw.set(BizStamp::getFxPinCfg, null);
+            }
+            update(null, clearUw);
+        }
         if (clearSet) {
-            update(null, new LambdaUpdateWrapper<BizStamp>()
-                    .eq(BizStamp::getStampId, existing.getStampId())
-                    .set(BizStamp::getSetId, null)
-                    .set(BizStamp::getSortInSet, null));
             existing.setSetTitle(null);
         } else if (existing.getSetId() != null) {
             Map<Long, String> titles = stampSetService.titleMapMine(username, Collections.singletonList(existing.getSetId()));

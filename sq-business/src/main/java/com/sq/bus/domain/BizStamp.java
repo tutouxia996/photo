@@ -40,6 +40,18 @@ public class BizStamp implements Serializable {
 
     private String remark;
 
+    /** 反光清漆/箔面：0关 1开 */
+    private String fxGloss;
+
+    /** 轻微凹凸：0关 1开 */
+    private String fxEmboss;
+
+    /** 针打微孔：0关 1开 */
+    private String fxPin;
+
+    /** 针打微孔参数 JSON：angle/density/phase */
+    private String fxPinCfg;
+
     /** 所属套票（可空） */
     private Long setId;
 

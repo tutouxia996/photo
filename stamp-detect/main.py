@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from PIL import Image
+from PIL import Image, ImageOps
 
 from crop_refine import crop_all_regions
 
@@ -78,8 +78,10 @@ def get_model():
 
 
 def read_image(data: bytes) -> np.ndarray:
-    im = Image.open(io.BytesIO(data)).convert("RGB")
-    return np.asarray(im)
+    # 手机横拍常带 EXIF Orientation；不转正会把竖票裁成横着的侧躺图
+    im = Image.open(io.BytesIO(data))
+    im = ImageOps.exif_transpose(im)
+    return np.asarray(im.convert("RGB"))
 
 
 def top_edge_angle(box: np.ndarray) -> float:
@@ -325,55 +327,70 @@ def detect_classical(rgb: np.ndarray) -> list[dict[str, Any]]:
             c.pop("_area", None)
         return sort_reading_order(nms_xyxy(cands))
 
-    # A 深色底（一图多票优先）
+    # A 深色底：亮色票纸岛（单枚特写可占画面大半，禁止落到彩色人物剪影）
     if dark_frac > 0.18:
         paper = ((luma > 55) & (luma < 250)).astype(np.uint8) * 255
         k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
         mask = cv2.morphologyEx(paper, cv2.MORPH_CLOSE, k)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
         # aspect 放宽到 3.8：竖长票（如青花瓷）约 2.1～3.0
-        # cover 放宽：多枚时单枚占比可能很小，单枚时又可能较大
-        regions = to_regions(_components_from_mask(mask), 0.012, 0.55, 0.55, 3.8, 0.9)
+        # cover 放宽：多枚占比小，特写单枚可到 0.88
+        regions = to_regions(_components_from_mask(mask), 0.012, 0.88, 0.55, 3.8, 0.9)
+        if regions:
+            return regions
+        # 过滤过严时取最大亮岛
+        cnts = _components_from_mask(mask)
+        best_c = None
+        best_area = 0.0
+        for c in cnts:
+            area = float(cv2.contourArea(c))
+            if area > best_area:
+                best_area = area
+                best_c = c
+        if best_c is not None and best_area / (aw * ah) >= 0.05:
+            regions = to_regions([best_c], 0.05, 0.95, 0.45, 4.0, 0.85)
+            if regions:
+                return regions
+
+    # B 彩色图稿：仅浅底护邮袋；黑底已在 A 处理
+    if dark_frac <= 0.18:
+        art = (chroma > 30).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(art, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        paper = ((luma > 150) & (chroma < 40)).astype(np.uint8) * 255
+        grow = mask.copy()
+        for _ in range(14):
+            dil = cv2.dilate(grow, np.ones((3, 3), np.uint8))
+            grow = np.where((dil > 0) & ((grow > 0) | (paper > 0)), 255, 0).astype(np.uint8)
+        regions = to_regions(_components_from_mask(grow), 0.012, 0.45, 0.5, 3.5, 0.8)
         if regions:
             return regions
 
-    # B 彩色图稿：白边扩张保证分枚完整，贴齿孔由前端 refine
-    art = (chroma > 30).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(art, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    paper = ((luma > 150) & (chroma < 40)).astype(np.uint8) * 255
-    grow = mask.copy()
-    for _ in range(14):
-        dil = cv2.dilate(grow, np.ones((3, 3), np.uint8))
-        grow = np.where((dil > 0) & ((grow > 0) | (paper > 0)), 255, 0).astype(np.uint8)
-    regions = to_regions(_components_from_mask(grow), 0.012, 0.45, 0.5, 3.5, 0.8)
-    if regions:
-        return regions
-
-    # C 单枚岛
-    mid = ((luma > 110) & (luma < 220)).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(mid, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
-    ff = mask.copy()
-    flood_mask = np.zeros((ah + 2, aw + 2), np.uint8)
-    for x in range(aw):
-        if ff[0, x]:
-            cv2.floodFill(ff, flood_mask, (x, 0), 0)
-        if ff[ah - 1, x]:
-            cv2.floodFill(ff, flood_mask, (x, ah - 1), 0)
-    for y in range(ah):
-        if ff[y, 0]:
-            cv2.floodFill(ff, flood_mask, (0, y), 0)
-        if ff[y, aw - 1]:
-            cv2.floodFill(ff, flood_mask, (aw - 1, y), 0)
-    regions = to_regions(_components_from_mask(ff), 0.06, 0.78, 0.55, 3.8, 0.7)
-    if regions:
-        # 精修角度
-        r0 = regions[0]
-        r0["angleDeg"] = estimate_angle_in_roi(
-            bgr, int(r0["x1"]), int(r0["y1"]), int(r0["x2"]), int(r0["y2"])
-        )
-        return [r0]
+    # C 单枚岛（仅浅底，避免黑底锁到人物中灰剪影）
+    if dark_frac <= 0.18:
+        mid = ((luma > 110) & (luma < 220)).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mid, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+        ff = mask.copy()
+        flood_mask = np.zeros((ah + 2, aw + 2), np.uint8)
+        for x in range(aw):
+            if ff[0, x]:
+                cv2.floodFill(ff, flood_mask, (x, 0), 0)
+            if ff[ah - 1, x]:
+                cv2.floodFill(ff, flood_mask, (x, ah - 1), 0)
+        for y in range(ah):
+            if ff[y, 0]:
+                cv2.floodFill(ff, flood_mask, (0, y), 0)
+            if ff[y, aw - 1]:
+                cv2.floodFill(ff, flood_mask, (aw - 1, y), 0)
+        regions = to_regions(_components_from_mask(ff), 0.06, 0.78, 0.55, 3.8, 0.7)
+        if regions:
+            # 精修角度
+            r0 = regions[0]
+            r0["angleDeg"] = estimate_angle_in_roi(
+                bgr, int(r0["x1"]), int(r0["y1"]), int(r0["x2"]), int(r0["y2"])
+            )
+            return [r0]
     return []
 
 

@@ -147,10 +147,10 @@ def _is_rim_keep_content(luma: np.ndarray, chroma: np.ndarray, bg_l: float, hard
 
 
 def _is_aa_gray_fringe(luma: np.ndarray, chroma: np.ndarray, hard: float) -> np.ndarray:
-    """黑底与白纸混合的中灰晕边。"""
-    lo = max(hard - 8.0, 35.0)
-    hi = max(hard + 55.0, 130.0)
-    return (luma >= lo) & (luma < hi) & (chroma < 22.0)
+    """黑底与白纸混合的中灰晕边（含抬亮后的深灰边）。"""
+    lo = max(hard - 14.0, 28.0)
+    hi = max(hard + 70.0, 140.0)
+    return (luma >= lo) & (luma < hi) & (chroma < 24.0)
 
 
 def _is_photo_black_bg(
@@ -159,10 +159,10 @@ def _is_photo_black_bg(
     """仅识别拍摄黑底残边（低亮+低彩），避免误伤暗色猫毛。"""
     if loose:
         # 外圈剥离用：抬高阈值，清掉齿孔外抬亮/压缩后的黑边
-        thr = min(max(bg_l + 34.0, 56.0), hard + 18.0)
-        return (luma <= thr) & (chroma < 28.0)
-    thr = min(max(bg_l + 22.0, 44.0), hard + 6.0)
-    return (luma <= thr) & (chroma < 22.0)
+        thr = min(max(bg_l + 42.0, 64.0), hard + 28.0)
+        return (luma <= thr) & (chroma < 30.0)
+    thr = min(max(bg_l + 26.0, 48.0), hard + 10.0)
+    return (luma <= thr) & (chroma < 24.0)
 
 
 def _drop_dark_outside_specks(
@@ -584,25 +584,26 @@ def _mask_to_alpha(
         alpha = _drop_dark_outside_specks(alpha, luma, chroma, bg_l, hard)
         alpha = _lock_core_opaque(alpha, core)
         alpha = _scrub_black_band_outside_core(alpha, core, luma, chroma, bg_l, hard)
-        # 齿孔外黑边 + 抗锯齿灰边
-        alpha = _peel_outer_black_fringe(alpha, core, luma, chroma, bg_l, hard, max_depth=7.5, passes=8)
+        # 齿孔外黑边 + 抗锯齿灰边（多趟清抬亮黑晕）
+        alpha = _peel_outer_black_fringe(alpha, core, luma, chroma, bg_l, hard, max_depth=9.0, passes=10)
         alpha = _lock_core_opaque(alpha, core)
         alpha = _drop_dark_outside_specks(alpha, luma, chroma, bg_l, hard)
         alpha = _lock_core_opaque(alpha, core)
 
         binary = (alpha > 0).astype(np.uint8) * 255
         dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
-        content = _is_stamp_content(luma, chroma, bg_l, hard)
+        # 外圈只保留够亮票纸或明显彩墨，避免中灰黑边残留
+        rim_keep = _is_rim_keep_content(luma, chroma, bg_l, hard)
         aa = _is_aa_gray_fringe(luma, chroma, hard)
-        # 只清非图稿的黑底/灰晕；齿孔内侧猫毛等 content 一律保留
         dark_rim = (
             (alpha > 0)
             & (core == 0)
-            & (dist_in < 2.5)
-            & (~content)
+            & (dist_in < 3.2)
+            & (~rim_keep)
             & (
                 _is_photo_black_bg(luma, chroma, bg_l, hard, loose=True)
                 | aa
+                | ((luma < max(hard + 36.0, 120.0)) & (chroma < 16.0))
             )
         )
         alpha[dark_rim] = 0
@@ -616,14 +617,17 @@ def _mask_to_alpha(
     core = cv2.erode(edge, k, iterations=1)
     band = (edge > 0) & (core == 0)
     outside = edge == 0
+    border = np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])
     if float(np.mean(outside)) > 0.01:
         bg = float(np.median(luma[outside]))
     else:
-        bg = float(np.median(np.concatenate([luma[0, :], luma[-1, :], luma[:, 0], luma[:, -1]])))
+        bg = float(np.median(border))
     alpha = edge.copy()
-    near_bg = (np.abs(luma - bg) < 16.0) & (chroma < 30)
-    alpha[band & near_bg] = 0
-    alpha[outside & near_bg] = 0
+    # 灰桌面/浅底：放宽近背景判定，清掉齿孔外灰边
+    near_bg = (np.abs(luma - bg) < 28.0) & (chroma < 36)
+    grayish = (luma >= 70.0) & (luma <= 200.0) & (chroma < 22.0)
+    alpha[band & (near_bg | grayish)] = 0
+    alpha[outside & (near_bg | grayish)] = 0
     alpha = _lock_core_opaque(alpha, core)
     alpha = _carve_convexity_valleys(alpha, min_depth=max(3.0, tooth * 0.65))
     alpha = _lock_core_opaque(alpha, core)
@@ -633,8 +637,17 @@ def _mask_to_alpha(
 
     binary = (alpha > 0).astype(np.uint8) * 255
     dist_in = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
+    # 外圈灰边直接抠掉，不再留半透明雾边
+    outer_gray = (
+        (alpha > 0)
+        & (core == 0)
+        & (dist_in <= 2.5)
+        & (chroma < 24.0)
+        & (np.abs(luma - bg) < 36.0)
+    )
+    alpha[outer_gray] = 0
     soft = (alpha > 0) & (core == 0) & (dist_in < 1.25) & (cv2.erode(binary, np.ones((3, 3), np.uint8)) == 0)
-    alpha[soft] = np.clip(dist_in[soft] * 170.0, 35, 255).astype(np.uint8)
+    alpha[soft] = 0
     return _lock_core_opaque(alpha, core), core
 
 
@@ -1059,6 +1072,149 @@ def refine_crop_rgb(rgb: np.ndarray, angle_hint: float = 0.0) -> tuple[np.ndarra
     return crop, ang, mode
 
 
+def _patch_text_features(gray: np.ndarray, chroma: np.ndarray, luma: np.ndarray) -> dict[str, float]:
+    """角落文字特征：纸面比例、横/竖笔画、墨迹对比。"""
+    if gray.size < 16:
+        return {"paper": 0.0, "horiz": 0.0, "vert": 0.0, "ink": 0.0, "latin": 0.0, "digit": 0.0}
+    g = gray.astype(np.float32)
+    paper = (luma > 165.0) & (chroma < 55.0)
+    paper_f = float(np.mean(paper))
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+    # 只在浅底上的深墨统计，避开彩色图稿
+    ink = paper & (luma < 145.0)
+    if float(np.mean(ink)) < 0.004:
+        ink = (luma < 130.0) & (chroma < 70.0)
+    ink_f = float(np.mean(ink))
+    if np.any(ink):
+        horiz = float(np.mean(np.abs(gy[ink])))
+        vert = float(np.mean(np.abs(gx[ink])))
+    else:
+        horiz = float(np.mean(np.abs(gy)))
+        vert = float(np.mean(np.abs(gx)))
+    # 横排拉丁（CHINA）：横向笔画占优 + 有纸面
+    latin = paper_f * ink_f * (horiz / (vert + 1e-3)) * min(horiz, 40.0)
+    # 面值数字区：小块深墨、横竖都有
+    digit = paper_f * ink_f * min(horiz, vert) * (1.0 + 0.4 * min(horiz, vert) / (max(horiz, vert) + 1e-3))
+    return {
+        "paper": paper_f,
+        "horiz": horiz,
+        "vert": vert,
+        "ink": ink_f,
+        "latin": float(latin),
+        "digit": float(digit),
+    }
+
+
+def _upright_score(rgb: np.ndarray) -> float:
+    """
+    中国邮票阅读正向：
+    - 右上常见横排 CHINA
+    - 左下常见面值 1.20元
+    - 人物/彩稿重心偏上（倒立时头在下方）
+    - 左缘浅底竖排「中国邮政」
+    横拍时「左边朝上 / 右边朝上」都靠四向竞选纠正。
+    """
+    h, w = rgb.shape[:2]
+    if h < 24 or w < 24:
+        return -1e9
+    r = rgb[:, :, 0].astype(np.float32)
+    g = rgb[:, :, 1].astype(np.float32)
+    b = rgb[:, :, 2].astype(np.float32)
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+    hy = max(4, h // 5)
+    hx = max(4, w // 3)
+    tl = _patch_text_features(gray[:hy, :hx], chroma[:hy, :hx], luma[:hy, :hx])
+    tr = _patch_text_features(gray[:hy, -hx:], chroma[:hy, -hx:], luma[:hy, -hx:])
+    bl = _patch_text_features(gray[-hy:, :hx], chroma[-hy:, :hx], luma[-hy:, :hx])
+    br = _patch_text_features(gray[-hy:, -hx:], chroma[-hy:, -hx:], luma[-hy:, -hx:])
+
+    # 关键：右上横排 ∩ 左下面值同时成立（避免竖排字横躺后冒充 CHINA）
+    combo = float(np.sqrt(max(tr["latin"], 1e-3) * max(bl["digit"], 1e-3)))
+    score = (
+        combo * 22.0
+        + tr["latin"] * 1.8
+        + bl["digit"] * 3.2
+        + br["digit"] * 0.8
+        + tl["vert"] * tl["paper"] * 0.015
+        - bl["latin"] * 6.0
+        - tr["digit"] * 3.0
+        - tl["latin"] * 2.0
+        - br["latin"] * 1.5
+    )
+
+    # 左缘竖排字（浅底竖笔），右缘不应更强
+    bw = max(3, w // 12)
+    left_f = _patch_text_features(gray[:, :bw], chroma[:, :bw], luma[:, :bw])
+    right_f = _patch_text_features(gray[:, -bw:], chroma[:, -bw:], luma[:, -bw:])
+    score += left_f["vert"] * left_f["paper"] * 0.03
+    score -= right_f["horiz"] * right_f["paper"] * 0.025  # 侧躺时左缘字会变顶缘横笔
+
+    # 彩稿/人物头：正向多在上半；倒立时高饱和跑到下半
+    y_cut = int(h * 0.48)
+    upper_c = float(np.mean(chroma[:y_cut, :]))
+    lower_c = float(np.mean(chroma[y_cut:, :]))
+    upper_ink = float(np.mean((luma[:y_cut, :] < 120) & (chroma[:y_cut, :] > 25)))
+    lower_ink = float(np.mean((luma[y_cut:, :] < 120) & (chroma[y_cut:, :] > 25)))
+    score += (upper_c - lower_c) * 0.7
+    score += (upper_ink - lower_ink) * 40.0
+
+    # 下缘应更「白」（面值条），上缘可有图稿顶到边
+    top_paper = float(np.mean((luma[: max(2, h // 14), :] > 170) & (chroma[: max(2, h // 14), :] < 50)))
+    bot_paper = float(np.mean((luma[-max(2, h // 14) :, :] > 170) & (chroma[-max(2, h // 14) :, :] < 50)))
+    score += (bot_paper - top_paper) * 10.0
+
+    aspect = h / max(1.0, float(w))
+    # 侧躺竖票会变成扁图，且 combo 通常很弱 → 重罚
+    if aspect < 0.82:
+        score -= 55.0 + (0.82 - aspect) * 80.0
+    elif 1.05 <= aspect <= 1.95:
+        score += 12.0
+    return float(score)
+
+
+def _rotate_rgb_alpha(rgb: np.ndarray, alpha: np.ndarray, rot: int) -> tuple[np.ndarray, np.ndarray]:
+    if rot % 360 == 0:
+        return rgb, alpha
+    code = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}.get(rot % 360)
+    if code is None:
+        return rgb, alpha
+    return cv2.rotate(rgb, code), cv2.rotate(alpha, code)
+
+
+def _upright_stamp(
+    rgb: np.ndarray, alpha: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """在 0/90/180/270 中选阅读正向（兼容左朝上/右朝上横拍）。"""
+    best_rot = 0
+    best_score = -1e18
+    best_rgb, best_a = rgb, alpha
+    scores: dict[int, float] = {}
+    for rot in (0, 90, 180, 270):
+        rr, aa = _rotate_rgb_alpha(rgb, alpha, rot)
+        if aa is not None and np.any(aa > 0):
+            masked = rr.copy()
+            masked[aa == 0] = 245
+            sc = _upright_score(masked)
+        else:
+            sc = _upright_score(rr)
+        scores[rot] = sc
+        if sc > best_score:
+            best_score = sc
+            best_rot = rot
+            best_rgb, best_a = rr, aa
+    # 与次优过于接近时，偏向保持原朝向，避免误转 180
+    ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+    if len(ranked) >= 2 and ranked[0][0] != 0:
+        lead, second = ranked[0][1], ranked[1][1]
+        if lead - second < max(2.5, abs(lead) * 0.04) and 0 in scores and scores[0] >= second - 1.0:
+            return rgb, alpha, 0
+    return best_rgb, best_a, int(best_rot)
+
+
 def refine_stamp_pair(
     rgb: np.ndarray, angle_hint: float = 0.0
 ) -> tuple[np.ndarray, np.ndarray, float, str, list[list[float]]]:
@@ -1067,6 +1223,7 @@ def refine_stamp_pair(
     2) 真实边缘 Mask（保留齿孔，无强闭运算）
     3) RGB + Mask 同一透视矩阵变换
     4) 变换后轻微细化 -> Alpha（齿孔凹陷透明）
+    5) 内容朝向扶正（纠正横拍侧躺）
     """
     if rgb is None or rgb.size < 100:
         raise ValueError("empty roi")
@@ -1083,6 +1240,9 @@ def refine_stamp_pair(
         out, alpha = _despill_black_fringe(src_rgb, alpha, core)
         alpha = _lock_core_opaque(alpha, core)
         out, alpha = _trim_by_alpha(out, alpha)
+        out, alpha, rot = _upright_stamp(out, alpha)
+        if rot:
+            ang = float(ang) + float(rot)
         return out, alpha, float(ang), amode if "dark" in amode else src_mode, []
 
     if cnt is None:
@@ -1100,6 +1260,7 @@ def refine_stamp_pair(
         if 0.4 <= abs(hough) <= 4.0:
             ang = hough
 
+    # 接近 ±90° 的「倾角」多半是侧躺票，走 AABB 再靠 upright 扶正
     if abs(ang) > 15:
         x, y, rw, rh = cv2.boundingRect(cnt)
         pad = max(3, int(0.02 * max(rw, rh)))
@@ -1141,6 +1302,10 @@ def refine_stamp_pair(
     crop, alpha = _despill_black_fringe(crop, alpha, core)
     alpha = _lock_core_opaque(alpha, core)
     crop, alpha = _trim_by_alpha(crop, alpha)
+    crop, alpha, rot = _upright_stamp(crop, alpha)
+    if rot:
+        ang = float(ang) + float(rot)
+        corners = []
     return crop, alpha, float(ang), alpha_mode if "dark" in alpha_mode else mode, corners
 
 

@@ -5,13 +5,285 @@
  * 3) 旋转后再定位，导出票面
  */
 
-function loadImage(src) {
+/**
+ * 加载图片并按 EXIF Orientation 转正（手机横拍必需）。
+ * 优先 createImageBitmap；失败再回退 Image + CSS image-orientation。
+ */
+async function loadImage(src) {
+  // createImageBitmap 可显式按 EXIF 转正，避免 canvas 画出侧躺原图
+  if (typeof createImageBitmap === 'function') {
+    try {
+      let blob
+      if (typeof src !== 'string') {
+        blob = src
+      } else if (src.startsWith('blob:') || src.startsWith('data:')) {
+        const res = await fetch(src)
+        blob = await res.blob()
+      } else {
+        const res = await fetch(src)
+        blob = await res.blob()
+      }
+      const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' })
+      const canvas = document.createElement('canvas')
+      canvas.width = bmp.width
+      canvas.height = bmp.height
+      canvas.getContext('2d').drawImage(bmp, 0, 0)
+      bmp.close?.()
+      // 伪装成 HTMLImageElement 够用的接口
+      return canvas
+    } catch {
+      /* fallback below */
+    }
+  }
   return new Promise((resolve, reject) => {
     const img = new Image()
+    // 现代浏览器对 Image 显示会应用 EXIF；drawImage 亦通常跟随
+    img.decoding = 'async'
     img.onload = () => resolve(img)
     img.onerror = () => reject(new Error('图片加载失败'))
     img.src = src
   })
+}
+
+function patchTextFeatures(gray, chroma, luma, w, h, x0, y0, x1, y1) {
+  const bw = Math.max(0, x1 - x0)
+  const bh = Math.max(0, y1 - y0)
+  if (bw < 4 || bh < 4) {
+    return { paper: 0, horiz: 0, vert: 0, ink: 0, latin: 0, digit: 0 }
+  }
+  let paperN = 0
+  let inkN = 0
+  let horiz = 0
+  let vert = 0
+  let inkH = 0
+  let inkV = 0
+  let inkEdgeN = 0
+  const total = bw * bh
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = y * w + x
+      const Y = luma[i]
+      const C = chroma[i]
+      const paper = Y > 165 && C < 55
+      if (paper) paperN++
+      const ink = (paper && Y < 145) || (Y < 130 && C < 70)
+      if (ink) inkN++
+      if (x > x0 && x < x1 - 1 && y > y0 && y < y1 - 1) {
+        const gx = Math.abs(gray[i + 1] - gray[i - 1])
+        const gy = Math.abs(gray[i + w] - gray[i - w])
+        horiz += gy
+        vert += gx
+        if (ink) {
+          inkH += gy
+          inkV += gx
+          inkEdgeN++
+        }
+      }
+    }
+  }
+  const edgeN = Math.max(1, (bw - 2) * (bh - 2))
+  const paperF = paperN / total
+  const inkF = inkN / total
+  const hMean = inkEdgeN ? inkH / inkEdgeN : horiz / edgeN
+  const vMean = inkEdgeN ? inkV / inkEdgeN : vert / edgeN
+  const latin = paperF * inkF * (hMean / (vMean + 1e-3)) * Math.min(hMean, 40)
+  const digit =
+    paperF * inkF * Math.min(hMean, vMean) * (1 + (0.4 * Math.min(hMean, vMean)) / (Math.max(hMean, vMean) + 1e-3))
+  return { paper: paperF, horiz: hMean, vert: vMean, ink: inkF, latin, digit }
+}
+
+/**
+ * 中国邮票阅读正向：右上 CHINA、左下面值、彩稿偏上。
+ * 兼容横拍「左边朝上 / 右边朝上」。
+ */
+function uprightStampScore(data, w, h) {
+  if (w < 24 || h < 24) return -1e9
+  const gray = new Float32Array(w * h)
+  const luma = new Float32Array(w * h)
+  const chroma = new Float32Array(w * h)
+  for (let i = 0; i < w * h; i++) {
+    const px = i * 4
+    const r = data[px]
+    const g = data[px + 1]
+    const b = data[px + 2]
+    const Y = 0.299 * r + 0.587 * g + 0.114 * b
+    gray[i] = Y
+    luma[i] = Y
+    chroma[i] = Math.max(r, g, b) - Math.min(r, g, b)
+  }
+  const hy = Math.max(4, (h / 5) | 0)
+  const hx = Math.max(4, (w / 3) | 0)
+  const tl = patchTextFeatures(gray, chroma, luma, w, h, 0, 0, hx, hy)
+  const tr = patchTextFeatures(gray, chroma, luma, w, h, w - hx, 0, w, hy)
+  const bl = patchTextFeatures(gray, chroma, luma, w, h, 0, h - hy, hx, h)
+  const br = patchTextFeatures(gray, chroma, luma, w, h, w - hx, h - hy, w, h)
+
+  const combo = Math.sqrt(Math.max(tr.latin, 1e-3) * Math.max(bl.digit, 1e-3))
+  let score =
+    combo * 22 +
+    tr.latin * 1.8 +
+    bl.digit * 3.2 +
+    br.digit * 0.8 +
+    tl.vert * tl.paper * 0.015 -
+    bl.latin * 6 -
+    tr.digit * 3 -
+    tl.latin * 2 -
+    br.latin * 1.5
+
+  const bw = Math.max(3, (w / 12) | 0)
+  const leftF = patchTextFeatures(gray, chroma, luma, w, h, 0, 0, bw, h)
+  const rightF = patchTextFeatures(gray, chroma, luma, w, h, w - bw, 0, w, h)
+  score += leftF.vert * leftF.paper * 0.03
+  score -= rightF.horiz * rightF.paper * 0.025
+
+  const yCut = (h * 0.48) | 0
+  let upperC = 0
+  let lowerC = 0
+  let upperInk = 0
+  let lowerInk = 0
+  let uN = 0
+  let lN = 0
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x
+      if (y < yCut) {
+        upperC += chroma[i]
+        if (luma[i] < 120 && chroma[i] > 25) upperInk++
+        uN++
+      } else {
+        lowerC += chroma[i]
+        if (luma[i] < 120 && chroma[i] > 25) lowerInk++
+        lN++
+      }
+    }
+  }
+  upperC = uN ? upperC / uN : 0
+  lowerC = lN ? lowerC / lN : 0
+  score += (upperC - lowerC) * 0.7
+  score += ((uN ? upperInk / uN : 0) - (lN ? lowerInk / lN : 0)) * 40
+
+  const strip = Math.max(2, (h / 14) | 0)
+  let topPaper = 0
+  let botPaper = 0
+  let tN = 0
+  let bN = 0
+  for (let y = 0; y < strip; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x
+      if (luma[i] > 170 && chroma[i] < 50) topPaper++
+      tN++
+    }
+  }
+  for (let y = h - strip; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x
+      if (luma[i] > 170 && chroma[i] < 50) botPaper++
+      bN++
+    }
+  }
+  score += ((bN ? botPaper / bN : 0) - (tN ? topPaper / tN : 0)) * 10
+
+  const aspect = h / Math.max(1, w)
+  if (aspect < 0.82) score -= 55 + (0.82 - aspect) * 80
+  else if (aspect >= 1.05 && aspect <= 1.95) score += 12
+  return score
+}
+
+function rotateCanvas90(source, turnsCW) {
+  const t = ((turnsCW % 4) + 4) % 4
+  if (!t) {
+    const copy = document.createElement('canvas')
+    copy.width = source.width
+    copy.height = source.height
+    copy.getContext('2d').drawImage(source, 0, 0)
+    return copy
+  }
+  const srcW = source.width
+  const srcH = source.height
+  const out = document.createElement('canvas')
+  if (t % 2 === 1) {
+    out.width = srcH
+    out.height = srcW
+  } else {
+    out.width = srcW
+    out.height = srcH
+  }
+  const ctx = out.getContext('2d')
+  ctx.translate(out.width / 2, out.height / 2)
+  ctx.rotate((t * Math.PI) / 2)
+  ctx.drawImage(source, -srcW / 2, -srcH / 2)
+  return out
+}
+
+/** 在 0/90/180/270 中选阅读正向，纠正左朝上/右朝上横拍 */
+function uprightStampCanvas(canvas) {
+  if (!canvas || canvas.width < 24 || canvas.height < 24) return { canvas, rot: 0 }
+  let best = canvas
+  let bestRot = 0
+  let bestScore = -1e18
+  const scores = []
+  for (let turns = 0; turns < 4; turns++) {
+    const rotated = rotateCanvas90(canvas, turns)
+    const ctx = rotated.getContext('2d', { willReadFrequently: true })
+    const { data } = ctx.getImageData(0, 0, rotated.width, rotated.height)
+    const score = uprightStampScore(data, rotated.width, rotated.height)
+    scores.push({ turns, score, canvas: rotated })
+    if (score > bestScore) {
+      bestScore = score
+      bestRot = turns * 90
+      best = rotated
+    }
+  }
+  scores.sort((a, b) => b.score - a.score)
+  // 分差过小且原朝向接近次优时，不硬转，交给手动旋转
+  if (scores[0].turns !== 0 && scores.length >= 2) {
+    const lead = scores[0].score
+    const second = scores[1].score
+    const zero = scores.find((s) => s.turns === 0)
+    if (lead - second < Math.max(2.5, Math.abs(lead) * 0.04) && zero && zero.score >= second - 1) {
+      return { canvas, rot: 0 }
+    }
+  }
+  return { canvas: best, rot: bestRot }
+}
+
+/** 把已裁好的票面按 90° 步进旋转（手动纠正朝向） */
+export async function rotateCropResult(crop, turnsCW = 1) {
+  if (!crop?.blob && !crop?.previewUrl) throw new Error('无可旋转票面')
+  const srcUrl = crop.previewUrl || URL.createObjectURL(crop.blob)
+  const revokeSrc = !crop.previewUrl
+  try {
+    const img = await loadImage(srcUrl)
+    const canvas = document.createElement('canvas')
+    canvas.width = img.width
+    canvas.height = img.height
+    canvas.getContext('2d').drawImage(img, 0, 0)
+    const rotated = rotateCanvas90(canvas, turnsCW)
+    const out = normalizeStampCanvasSize(rotated, 1600)
+    const asPng = !!(crop.hasTransparent || (crop.blob?.type || '').includes('png'))
+    const blob = await new Promise((resolve, reject) => {
+      out.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('旋转导出失败'))),
+        asPng ? 'image/png' : 'image/jpeg',
+        asPng ? undefined : 0.93
+      )
+    })
+    if (crop.previewUrl) URL.revokeObjectURL(crop.previewUrl)
+    crop.blob = blob
+    crop.previewUrl = URL.createObjectURL(blob)
+    crop.width = out.width
+    crop.height = out.height
+    crop.hasTransparent = asPng
+    crop.orientationFixed = true
+    crop.manualCorrected = false
+    crop.pendingQuad = null
+    if (asPng && crop.sourceName && !/\.png$/i.test(crop.sourceName)) {
+      crop.sourceName = crop.sourceName.replace(/\.[^.]+$/, '') + '.png'
+    }
+    return crop
+  } finally {
+    if (revokeSrc) URL.revokeObjectURL(srcUrl)
+  }
 }
 
 function isPaper(r, g, b) {
@@ -537,7 +809,8 @@ export async function applyManualQuadCrop(fileOrUrl, quadNatural, opts = {}) {
     const warped = warpStampByQuad(canvas, quad)
     if (!warped?.canvas) throw new Error('透视矫正失败')
     const cut = cutoutStampOnBlack(warped.canvas)
-    const out = cut.canvas || warped.canvas
+    const uprighted = uprightStampCanvas(cut.canvas || warped.canvas)
+    const out = normalizeStampCanvasSize(uprighted.canvas, opts.longEdge ?? 1600)
     const asPng = !!cut.hasTransparent
     const blob = await new Promise((resolve, reject) => {
       out.toBlob(
@@ -550,7 +823,7 @@ export async function applyManualQuadCrop(fileOrUrl, quadNatural, opts = {}) {
       blob,
       width: out.width,
       height: out.height,
-      angle: warped.angle || 0,
+      angle: (warped.angle || 0) + (uprighted.rot || 0),
       previewUrl: URL.createObjectURL(blob),
       hasTransparent: asPng,
       manualCorrected: true
@@ -1364,8 +1637,46 @@ function componentsToObbCands(comps, aw, ah) {
 }
 
 /**
+ * 黑底单枚：用亮色票纸岛估四角（避免 detectFrameQuad 锁到彩色图稿竖条）
+ * @returns {{quad, angle, edgeDeg}|null}
+ */
+export function detectDarkPaperQuad(data, w, h) {
+  const analyzed = analyzeStampPaper(data, w, h, 900)
+  if (analyzed.darkFrac < 0.12 || !analyzed.best) return null
+  const { best, scale, aw, ah } = analyzed
+  const cover = best.filled.n / (aw * ah)
+  if (cover < 0.06 || cover > 0.96) return null
+  const aspect = Math.max(best.bw, best.bh) / Math.max(1e-6, Math.min(best.bw, best.bh))
+  if (aspect > 3.8 || aspect < 0.4) return null
+
+  const step = Math.max(1, Math.ceil(best.filled.n / 2200))
+  const xs = []
+  const ys = []
+  for (let i = 0; i < best.filled.n; i += step) {
+    xs.push(best.filled.xs[i])
+    ys.push(best.filled.ys[i])
+  }
+  const rect = minAreaRectFromPoints(xs, ys, 0.25)
+  if (!rect) {
+    // 退回 AABB
+    const pad = Math.max(2, Math.round(Math.max(best.bw, best.bh) * 0.012))
+    return {
+      quad: orderQuadStable([
+        { x: (best.minX - pad) / scale, y: (best.minY - pad) / scale },
+        { x: (best.maxX + 1 + pad) / scale, y: (best.minY - pad) / scale },
+        { x: (best.maxX + 1 + pad) / scale, y: (best.maxY + 1 + pad) / scale },
+        { x: (best.minX - pad) / scale, y: (best.maxY + 1 + pad) / scale }
+      ]),
+      angle: analyzed.canvasAngle || 0,
+      edgeDeg: analyzed.edgeDeg || 0
+    }
+  }
+  return rectFromObb({ ...rect, filledN: best.filled.n }, scale, 0.015)
+}
+
+/**
  * 多枚票面区域检测：
- * - 深色底扫描件：亮岛分割
+ * - 深色底扫描件：亮岛分割（含单枚）
  * - 浅底/护邮袋：彩色图稿斑块 + 有限扩到白边
  * @returns {{quad, angle, edgeDeg}[]}
  */
@@ -1391,7 +1702,7 @@ export function detectStampRegions(data, w, h) {
   }
   const darkFrac = darkCount / (aw * ah)
 
-  // A) 深色底：亮色票面岛
+  // A) 深色底：亮色票面岛（单枚/多枚都走这里，禁止落到彩色图稿竖条）
   if (darkFrac > 0.18) {
     const paper = new Uint8Array(aw * ah)
     for (let i = 0; i < paper.length; i++) paper[i] = luma[i] > 55 && luma[i] < 250 ? 1 : 0
@@ -1399,20 +1710,35 @@ export function detectStampRegions(data, w, h) {
     mask = morphOpenProper(mask, aw, ah, 2)
     const comps = listComponents(mask, aw, ah, 120)
     const cands = componentsToObbCands(comps, aw, ah)
-    const picked = stampLikeFilter(cands, aw, ah, {
-      coverLo: 0.025,
-      coverHi: 0.32,
-      solLo: 0.65,
-      aspectLo: 0.45,
+    // 多枚时单枚占比小；特写单枚可到 0.85
+    let picked = stampLikeFilter(cands, aw, ah, {
+      coverLo: 0.02,
+      coverHi: 0.88,
+      solLo: 0.58,
+      aspectLo: 0.4,
       aspectHi: 3.8
     })
     if (picked.length >= 2) {
       return picked.map((c) => rectFromObb(c, scale, 0.02))
     }
+    if (picked.length === 1) {
+      return [rectFromObb(picked[0], scale, 0.015)]
+    }
+    // 过滤过严时取最大亮岛
+    const loose = cands
+      .filter((c) => {
+        const cover = c.filledN / (aw * ah)
+        const aspect = Math.max(c.bw, c.bh) / Math.max(1e-6, Math.min(c.bw, c.bh))
+        return cover >= 0.05 && cover <= 0.95 && c.solidity >= 0.5 && aspect <= 4.0
+      })
+      .sort((a, b) => b.filledN - a.filledN)
+    if (loose.length) {
+      return [rectFromObb(loose[0], scale, 0.015)]
+    }
   }
 
-  // B) 彩色图稿斑块（灰底护邮袋、散票）
-  {
+  // B) 彩色图稿斑块（灰底护邮袋、散票）——黑底已在 A 处理，避免锁到人物剪影
+  if (darkFrac <= 0.18) {
     const art = new Uint8Array(aw * ah)
     for (let i = 0; i < art.length; i++) art[i] = chroma[i] > 30 ? 1 : 0
     let mask = morphClose(art, aw, ah, 4)
@@ -1445,8 +1771,8 @@ export function detectStampRegions(data, w, h) {
     }
   }
 
-  // C) 单枚护邮袋：去掉贴边连通的亮区，取最大岛
-  {
+  // C) 单枚护邮袋：去掉贴边连通的亮区，取最大岛（仅浅底）
+  if (darkFrac <= 0.18) {
     const mid = new Uint8Array(aw * ah)
     for (let i = 0; i < mid.length; i++) {
       mid[i] = luma[i] > 110 && luma[i] < 220 ? 1 : 0
@@ -1512,7 +1838,8 @@ export function detectStampRegions(data, w, h) {
 }
 
 /**
- * 黑底单票抠图：近黑硬透明，齿孔谷按亮度切开，内部图稿孔填回。
+ * 黑底/灰底单票抠图：近背景硬透明，齿孔谷按亮度切开，内部图稿孔填回。
+ * 灰桌面横拍时不能把 bg 阈值封死在 42，否则整片灰底会被当成票纸留下。
  * @returns {{ canvas: HTMLCanvasElement, hasTransparent: boolean }}
  */
 function cutoutStampOnBlack(sourceCanvas) {
@@ -1526,17 +1853,28 @@ function cutoutStampOnBlack(sourceCanvas) {
   const data = img.data
   const luma = new Float32Array(w * h)
   const border = []
+  let borderChromaSum = 0
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4
       const yv = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
       luma[y * w + x] = yv
-      if (y === 0 || y === h - 1 || x === 0 || x === w - 1) border.push(yv)
+      if (y === 0 || y === h - 1 || x === 0 || x === w - 1) {
+        border.push(yv)
+        borderChromaSum +=
+          Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2])
+      }
     }
   }
   border.sort((a, b) => a - b)
-  const bgL = Math.min(42, border[Math.floor(border.length * 0.35)] || 0)
-  const hard = Math.max(bgL + 22, 48)
+  const borderP35 = border[Math.floor(border.length * 0.35)] || 0
+  const borderMed = border[Math.floor(border.length * 0.5)] || 0
+  const borderChroma = border.length ? borderChromaSum / border.length : 0
+  // 灰桌面/浅底：外圈中亮低彩；真黑底：外圈很暗
+  const grayBg = borderMed > 58 && borderMed < 210 && borderChroma < 28
+  const bgL = grayBg ? borderP35 : Math.min(42, borderP35)
+  // 灰底时种子只要明显亮于桌面的票纸；黑底保持原阈值
+  const hard = grayBg ? Math.max(borderMed + 18, bgL + 22, 118) : Math.max(bgL + 22, 48)
   const full = Math.max(hard + 38, 100)
 
   // 二值前景：轻度开运算去噪，只取最大主票（避免强开切断毛发/文字）
@@ -1586,20 +1924,27 @@ function cutoutStampOnBlack(sourceCanvas) {
     else if (body[i] && !(isPhotoBg && !isContent)) alpha[i] = 255
   }
 
-  // 从外向内剥离齿孔外黑边（多趟）
-  for (let pass = 0; pass < 7; pass++) {
+  // 从外向内剥离齿孔外黑边（多趟，阈值略松以清掉抬亮黑晕）
+  for (let pass = 0; pass < 10; pass++) {
     const next = alpha.slice()
     let changed = false
+    const thr = Math.min(bgThrLoose + pass * 2, Math.max(hard + 28, 92))
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const i = y * w + x
         if (!alpha[i] || core[i]) continue
         const px = i * 4
         const yv = luma[i]
-        const chroma = Math.max(data[px], data[px + 1], data[px + 2]) - Math.min(data[px], data[px + 1], data[px + 2])
-        const isContent = (yv > hard && yv < 252) || chroma >= 18 || (yv > bgL + 10 && chroma >= 12)
+        const chroma =
+          Math.max(data[px], data[px + 1], data[px + 2]) -
+          Math.min(data[px], data[px + 1], data[px + 2])
+        // 亮票纸/彩墨才算内容；中灰晕边不算
+        const isContent =
+          (yv >= Math.max(hard + 28, 110) && yv < 252) ||
+          chroma >= 20 ||
+          (yv > bgL + 16 && chroma >= 14)
         if (isContent) continue
-        if (!(yv <= bgThrLoose && chroma < 28)) continue
+        if (!(yv <= thr && chroma < 30)) continue
         let touchOut = false
         for (let dy = -2; dy <= 2 && !touchOut; dy++) {
           for (let dx = -2; dx <= 2; dx++) {
@@ -1620,7 +1965,7 @@ function cutoutStampOnBlack(sourceCanvas) {
     if (!changed) break
   }
 
-  // 最外圈：只抠非图稿的黑底/中灰晕边，齿孔内侧猫毛保留
+  // 最外圈：只抠非图稿的黑底/中灰晕边，齿孔内侧彩墨保留
   {
     const brightPaper = Math.max(hard + 40, 125)
     const next = alpha.slice()
@@ -1630,11 +1975,14 @@ function cutoutStampOnBlack(sourceCanvas) {
         if (!alpha[i] || core[i]) continue
         const px = i * 4
         const yv = luma[i]
-        const chroma = Math.max(data[px], data[px + 1], data[px + 2]) - Math.min(data[px], data[px + 1], data[px + 2])
-        const isContent = (yv > hard && yv < 252) || chroma >= 16 || (yv > bgL + 8 && chroma >= 10)
+        const chroma =
+          Math.max(data[px], data[px + 1], data[px + 2]) -
+          Math.min(data[px], data[px + 1], data[px + 2])
+        const isContent =
+          (yv >= brightPaper && yv < 252) || chroma >= 18 || (yv > bgL + 14 && chroma >= 14)
         if (isContent) continue
-        const aaGray = yv >= Math.max(hard - 8, 35) && yv < brightPaper && chroma < 14
-        const photoBg = yv <= bgThrLoose && chroma < 18
+        const aaGray = yv >= Math.max(hard - 12, 30) && yv < brightPaper && chroma < 18
+        const photoBg = yv <= Math.max(bgThrLoose + 8, 72) && chroma < 22
         let touchOut = false
         for (let dy = -1; dy <= 1 && !touchOut; dy++) {
           for (let dx = -1; dx <= 1; dx++) {
@@ -1647,6 +1995,37 @@ function cutoutStampOnBlack(sourceCanvas) {
           }
         }
         if (touchOut && (aaGray || photoBg)) next[i] = 0
+      }
+    }
+    for (let i = 0; i < alpha.length; i++) alpha[i] = next[i]
+  }
+
+  // 再清一圈贴边近黑/中灰（压缩后常见抬亮黑边）
+  {
+    const next = alpha.slice()
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x
+        if (!alpha[i] || core[i]) continue
+        const px = i * 4
+        const yv = luma[i]
+        const chroma =
+          Math.max(data[px], data[px + 1], data[px + 2]) -
+          Math.min(data[px], data[px + 1], data[px + 2])
+        if (chroma >= 16) continue
+        if (yv >= Math.max(hard + 36, 120)) continue
+        let touchOut = false
+        for (let dy = -1; dy <= 1 && !touchOut; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx
+            const ny = y + dy
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h || !alpha[ny * w + nx]) {
+              touchOut = true
+              break
+            }
+          }
+        }
+        if (touchOut) next[i] = 0
       }
     }
     for (let i = 0; i < alpha.length; i++) alpha[i] = next[i]
@@ -1720,10 +2099,31 @@ function morphErode(mask, aw, ah, radius = 2) {
   return out
 }
 
+/** 入库统一长边像素，避免远近拍摄导致文件分辨率差太多 */
+export function normalizeStampCanvasSize(canvas, longEdge = 1600) {
+  if (!canvas) return canvas
+  const w = canvas.width
+  const h = canvas.height
+  const long = Math.max(w, h)
+  if (long < 24) return canvas
+  const scale = longEdge / long
+  if (Math.abs(scale - 1) < 0.06) return canvas
+  const out = document.createElement('canvas')
+  out.width = Math.max(8, Math.round(w * scale))
+  out.height = Math.max(8, Math.round(h * scale))
+  const ctx = out.getContext('2d')
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.clearRect(0, 0, out.width, out.height)
+  ctx.drawImage(canvas, 0, 0, out.width, out.height)
+  return out
+}
+
 function exportCropResult(out, angle, meta) {
   const wantPng = !!meta?.hasTransparent
+  const normalized = normalizeStampCanvasSize(out, meta?.longEdge ?? 1600)
   return new Promise((resolve, reject) => {
-    out.toBlob(
+    normalized.toBlob(
       (b) => {
         if (!b) {
           reject(new Error('裁剪导出失败'))
@@ -1731,10 +2131,10 @@ function exportCropResult(out, angle, meta) {
         }
         resolve({
           blob: b,
-          width: out.width,
-          height: out.height,
+          width: normalized.width,
+          height: normalized.height,
           previewUrl: URL.createObjectURL(b),
-          rect: { x: 0, y: 0, w: out.width, h: out.height },
+          rect: { x: 0, y: 0, w: normalized.width, h: normalized.height },
           norm: { x: 0, y: 0, w: 1, h: 1 },
           angle,
           ...meta,
@@ -1792,9 +2192,14 @@ function cropByFrameOrQuad(canvas, frame) {
     )
   }
 
-  // 黑底抠齿孔（本地回退也要出透明 PNG）
+  // 黑底抠齿孔（本地回退也要出透明 PNG）+ 阅读正向扶正
   const cut = cutoutStampOnBlack(rough)
-  return { out: cut.canvas || rough, angle, hasTransparent: !!cut.hasTransparent }
+  const uprighted = uprightStampCanvas(cut.canvas || rough)
+  return {
+    out: uprighted.canvas,
+    angle: angle + (uprighted.rot || 0),
+    hasTransparent: !!cut.hasTransparent
+  }
 }
 
 /** 后端 xyxy + angleDeg → 裁切用 frame（坐标系与当前 canvas 一致） */
@@ -2015,22 +2420,29 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
       if (items.length >= 2) return { items }
     }
 
-    // 2) 单枚：印刷框 / 单区域 / AABB
-    let frame = detectFrameQuad(data, w, h)
-    if (!frame && regions.length === 1) frame = regions[0]
-    if (!frame) {
-      const rough = detectStampRect(data, w, h)
-      const pad = Math.round(Math.max(rough.w, rough.h) * 0.25)
-      const rx0 = Math.max(0, rough.x - pad)
-      const ry0 = Math.max(0, rough.y - pad)
-      const rw = Math.min(w, rough.x + rough.w + pad) - rx0
-      const rh = Math.min(h, rough.y + rough.h + pad) - ry0
-      const roi = ctx.getImageData(rx0, ry0, rw, rh)
-      const local = detectFrameQuad(roi.data, rw, rh)
-      if (local?.quad) {
-        frame = {
-          ...local,
-          quad: local.quad.map((p) => ({ x: p.x + rx0, y: p.y + ry0 }))
+    // 2) 单枚：黑底亮岛优先，禁止印刷框锁到彩色人物竖条
+    const paper = analyzeStampPaper(data, w, h)
+    let frame = null
+    if (paper.darkFrac > 0.12) {
+      frame = detectDarkPaperQuad(data, w, h)
+      if (!frame && regions.length === 1) frame = regions[0]
+    } else {
+      if (regions.length === 1) frame = regions[0]
+      if (!frame) frame = detectFrameQuad(data, w, h)
+      if (!frame) {
+        const rough = detectStampRect(data, w, h)
+        const pad = Math.round(Math.max(rough.w, rough.h) * 0.25)
+        const rx0 = Math.max(0, rough.x - pad)
+        const ry0 = Math.max(0, rough.y - pad)
+        const rw = Math.min(w, rough.x + rough.w + pad) - rx0
+        const rh = Math.min(h, rough.y + rough.h + pad) - ry0
+        const roi = ctx.getImageData(rx0, ry0, rw, rh)
+        const local = detectFrameQuad(roi.data, rw, rh)
+        if (local?.quad) {
+          frame = {
+            ...local,
+            quad: local.quad.map((p) => ({ x: p.x + rx0, y: p.y + ry0 }))
+          }
         }
       }
     }
@@ -2054,9 +2466,10 @@ export async function autoCropStamps(fileOrUrl, opts = {}) {
       rect = tightenRectByBody(data, w, h, rect)
       out = cropCanvas(canvas, rect.x, rect.y, rect.w, rect.h)
       const cut = cutoutStampOnBlack(out)
-      out = cut.canvas || out
+      const uprighted = uprightStampCanvas(cut.canvas || out)
+      out = uprighted.canvas
       hasTransparent = !!cut.hasTransparent
-      angle = 0
+      angle = uprighted.rot || 0
       frame = {
         quad: [
           { x: rect.x, y: rect.y },
@@ -2099,6 +2512,49 @@ export async function autoCropStamp(fileOrUrl, opts = {}) {
 
 export function revokeCropPreview(result) {
   if (result?.previewUrl) URL.revokeObjectURL(result.previewUrl)
+}
+
+/**
+ * 将已有裁切 blob 规范到统一长边（覆盖服务端原图分辨率差异）
+ */
+export async function normalizeCropBlob(blob, opts = {}) {
+  if (!blob) return null
+  const longEdge = opts.longEdge ?? 1600
+  const url = URL.createObjectURL(blob)
+  try {
+    const img = await loadImage(url)
+    const canvas = document.createElement('canvas')
+    canvas.width = img.width
+    canvas.height = img.height
+    canvas.getContext('2d').drawImage(img, 0, 0)
+    const out = normalizeStampCanvasSize(canvas, longEdge)
+    if (out.width === canvas.width && out.height === canvas.height) {
+      return {
+        blob,
+        width: canvas.width,
+        height: canvas.height,
+        previewUrl: null,
+        hasTransparent: (blob.type || '').includes('png')
+      }
+    }
+    const asPng = (blob.type || '').includes('png')
+    const next = await new Promise((resolve, reject) => {
+      out.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('规范化导出失败'))),
+        asPng ? 'image/png' : 'image/jpeg',
+        asPng ? undefined : 0.93
+      )
+    })
+    return {
+      blob: next,
+      width: out.width,
+      height: out.height,
+      previewUrl: URL.createObjectURL(next),
+      hasTransparent: asPng
+    }
+  } finally {
+    URL.revokeObjectURL(url)
+  }
 }
 
 // 兼容旧调用（已不再依赖 vue-cropper）
